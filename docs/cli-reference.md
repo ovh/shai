@@ -17,8 +17,8 @@ These flags work with most commands.
 | `--temperature <float>` | Set the LLM sampling temperature |
 | `--advisor` | Have a second model, the `advisor` role, review the agent's steps and leave short notes. Read-only. See [Advisor](configurations/auth.md#advisor) |
 | `--prewalk-into <target>` | Hand the session off to another model after its first edit. `<target>` is a role name or `<provider>/<model>`; overrides `prewalk.into` from the config. See [Prewalk](configurations/auth.md#prewalk) |
-| `--tools <list>` | Only allow these built-in tools (comma-separated, headless mode). With `--agent`, restricts the agent's tools: tools it does not have are not added, and its MCP tools are dropped |
-| `--remove <list>` | Remove specific tools (comma-separated, headless mode), also from the `--agent`'s tools |
+| `--tools <list>` | Only allow these built-in tools (comma-separated, headless mode). With `--agent`, restricts the agent's tools: tools it does not have are not added, and its MCP tools are dropped unless listed as `<server>:<tool>`. A built-in name never matches an MCP tool that reuses it |
+| `--remove <list>` | Remove specific tools (comma-separated, headless mode), also from the `--agent`'s tools. MCP tools are removed as `<server>:<tool>` |
 | `--list-tools` | List all available tools |
 | `-v`, `--version` | Show version information |
 
