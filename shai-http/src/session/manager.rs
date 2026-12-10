@@ -239,7 +239,9 @@ impl SessionManager {
         http_request_id: &String,
         session_id: &str,
     ) -> Result<(), AgentError> {
-        if let Some(session) = self.sessions.lock().await.get(session_id) {
+        // Do not hold the registry lock while waiting for the agent to stop.
+        let session = self.sessions.lock().await.get(session_id).cloned();
+        if let Some(session) = session {
             session.cancel(http_request_id).await?;
         }
         Ok(())
@@ -248,5 +250,60 @@ impl SessionManager {
     /// Get the number of active sessions
     pub async fn session_count(&self) -> usize {
         self.sessions.lock().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shai_core::agent::{AgentController, AgentRequest, AgentResponse};
+    use tokio::sync::{broadcast, mpsc};
+
+    #[tokio::test]
+    async fn cancellation_releases_registry_before_waiting_for_agent() {
+        let manager = SessionManager::new(SessionManagerConfig::default());
+        let (txcmd, mut rxcmd) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = broadcast::channel(1);
+
+        let session = Arc::new(AgentSession::new(
+            "test-session".to_string(),
+            AgentController { txcmd },
+            event_rx,
+            tokio::spawn(std::future::pending::<()>()),
+            tokio::spawn(std::future::pending::<()>()),
+            None,
+            false,
+        ));
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(session.session_id.clone(), session);
+
+        let request_id = "test-request".to_string();
+        let cancellation = manager.cancel_session(&request_id, "test-session");
+        futures::pin_mut!(cancellation);
+
+        // Poll until the controller is waiting for the termination acknowledgement.
+        assert!(futures::poll!(&mut cancellation).is_pending());
+        let command = rxcmd.try_recv().expect("expected termination command");
+        assert!(matches!(command.command, AgentRequest::Terminate));
+
+        // The global registry must remain available while termination is pending.
+        assert!(manager.sessions.try_lock().is_ok());
+        assert_eq!(manager.session_count().await, 1);
+
+        command.backchannel.send(AgentResponse::Ack).unwrap();
+        cancellation.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_unknown_session_remains_a_no_op() {
+        let manager = SessionManager::new(SessionManagerConfig::default());
+        manager
+            .cancel_session(&"test-request".to_string(), "unknown-session")
+            .await
+            .unwrap();
+        assert_eq!(manager.session_count().await, 0);
     }
 }
