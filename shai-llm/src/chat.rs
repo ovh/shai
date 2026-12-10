@@ -143,7 +143,7 @@ impl ChatClient {
     ///
     /// `retry_after` must be read from the response headers before the body
     /// is consumed.
-    fn error_from_status(
+    pub(crate) fn error_from_status(
         status: reqwest::StatusCode,
         retry_after: Option<std::time::Duration>,
         error_text: String,

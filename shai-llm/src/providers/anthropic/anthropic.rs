@@ -1,4 +1,5 @@
 use super::api::*;
+use crate::chat::ChatClient;
 use crate::error::{retry_after_from_headers, RateLimitedError};
 use crate::provider::{EnvVar, LlmError, LlmProvider, LlmStream, ProviderInfo};
 use async_trait::async_trait;
@@ -49,7 +50,11 @@ impl AnthropicProvider {
                 retry_after_from_headers(headers),
                 format!("Anthropic API error: {}", body),
             )),
-            _ => format!("Anthropic API error (HTTP {}): {}", status.as_u16(), body).into(),
+            _ => Box::new(ChatClient::error_from_status(
+                status,
+                None,
+                format!("Anthropic API error (HTTP {}): {}", status.as_u16(), body),
+            )),
         }
     }
 
@@ -583,7 +588,9 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod http_error_tests {
     use super::AnthropicProvider;
+    use crate::chat::ChatError;
     use crate::error::RateLimitedError;
+    use openai_dive::v1::error::APIError;
     use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
     use reqwest::StatusCode;
     use std::time::Duration;
@@ -613,12 +620,51 @@ mod http_error_tests {
     }
 
     #[test]
-    fn other_statuses_stay_plain_errors() {
+    fn permanent_http_errors_use_typed_api_errors() {
         let headers = headers_with_retry_after("3");
-        let error =
-            AnthropicProvider::http_error(StatusCode::UNAUTHORIZED, &headers, "bad key".into());
-        assert!(error.downcast_ref::<RateLimitedError>().is_none());
-        assert!(error.to_string().contains("401"));
-        assert!(error.to_string().contains("bad key"));
+        for (status, expected) in [
+            (
+                StatusCode::BAD_REQUEST,
+                APIError::InvalidRequestError(String::new()),
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                APIError::AuthenticationError(String::new()),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                APIError::PermissionError(String::new()),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                APIError::NotFoundError(String::new()),
+            ),
+        ] {
+            let error = AnthropicProvider::http_error(status, &headers, "provider error".into());
+            let Some(ChatError::Api(actual)) = error.downcast_ref::<ChatError>() else {
+                panic!("expected typed API error for {status}: {error}");
+            };
+            assert_eq!(
+                std::mem::discriminant(actual),
+                std::mem::discriminant(&expected)
+            );
+            assert!(error.to_string().contains(&status.as_u16().to_string()));
+            assert!(error.to_string().contains("provider error"));
+        }
+    }
+
+    #[test]
+    fn other_server_errors_preserve_status_and_body() {
+        let error = AnthropicProvider::http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &HeaderMap::new(),
+            "server error".into(),
+        );
+        assert!(matches!(
+            error.downcast_ref::<ChatError>(),
+            Some(ChatError::Api(APIError::UnknownError(500, _)))
+        ));
+        assert!(error.to_string().contains("500"));
+        assert!(error.to_string().contains("server error"));
     }
 }
