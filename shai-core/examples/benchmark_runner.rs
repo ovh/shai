@@ -32,6 +32,53 @@ struct VerifyResult {
     passed: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct AggregateSummary {
+    attempted: usize,
+    passed: usize,
+    failed: usize,
+    no_verify: usize,
+    errors: usize,
+    reported_tokens: u64,
+    total_duration_ms: u64,
+}
+
+fn aggregate(reports: &[Report], errors: usize, attempted: usize) -> AggregateSummary {
+    let passed = reports
+        .iter()
+        .filter(|report| {
+            !report.verification.is_empty() && report.verification.iter().all(|v| v.passed)
+        })
+        .count();
+    let failed = reports
+        .iter()
+        .filter(|report| {
+            !report.verification.is_empty() && !report.verification.iter().all(|v| v.passed)
+        })
+        .count();
+    let no_verify = reports
+        .iter()
+        .filter(|report| report.verification.is_empty())
+        .count();
+    let reported_tokens = reports
+        .iter()
+        .map(|report| {
+            u64::from(report.summary.total_input) + u64::from(report.summary.total_output)
+        })
+        .sum();
+    let total_duration_ms = reports.iter().map(|report| report.total_duration_ms).sum();
+
+    AggregateSummary {
+        attempted,
+        passed,
+        failed,
+        no_verify,
+        errors,
+        reported_tokens,
+        total_duration_ms,
+    }
+}
+
 fn parse_args() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -175,7 +222,8 @@ fn main() {
         );
         match run_benchmark(script, &output_dir) {
             Ok(report) => {
-                let total_tokens = report.summary.total_input + report.summary.total_output;
+                let total_tokens =
+                    u64::from(report.summary.total_input) + u64::from(report.summary.total_output);
                 eprintln!(
                     "  {} {} | {} tokens | {:.1}s",
                     format_status(&report),
@@ -200,7 +248,8 @@ fn main() {
     println!("{}", "-".repeat(85));
 
     for report in &reports {
-        let total_tokens = report.summary.total_input + report.summary.total_output;
+        let total_tokens =
+            u64::from(report.summary.total_input) + u64::from(report.summary.total_output);
 
         println!(
             "{:<30} {:<12} {:<10} {:<8} {:>10} {:>9.1}s",
@@ -226,31 +275,18 @@ fn main() {
         println!("  {}", error);
     }
 
-    // Aggregate stats: token and duration totals cover valid reports only.
-    let total_tokens: u32 = reports
-        .iter()
-        .map(|r| r.summary.total_input + r.summary.total_output)
-        .sum();
-    let total_duration: u64 = reports.iter().map(|r| r.total_duration_ms).sum();
-    let passed = reports
-        .iter()
-        .filter(|r| !r.verification.is_empty() && r.verification.iter().all(|v| v.passed))
-        .count();
-    let failed = reports
-        .iter()
-        .filter(|r| !r.verification.is_empty() && !r.verification.iter().all(|v| v.passed))
-        .count();
-    let no_verify = reports.iter().filter(|r| r.verification.is_empty()).count();
+    // Failed attempts are counted, but only valid reports contribute metrics.
+    let summary = aggregate(&reports, errors.len(), scripts.len());
 
     println!(
         "\nTotal: {} attempted, {} passed, {} failed, {} no-verify, {} errors | reported: {} tokens | {:.1}s",
-        scripts.len(),
-        passed,
-        failed,
-        no_verify,
-        errors.len(),
-        total_tokens,
-        total_duration as f64 / 1000.0
+        summary.attempted,
+        summary.passed,
+        summary.failed,
+        summary.no_verify,
+        summary.errors,
+        summary.reported_tokens,
+        summary.total_duration_ms as f64 / 1000.0
     );
 
     eprintln!("\nResults written to: {}/", run_dir);
@@ -287,6 +323,35 @@ mod tests {
         }
     }
 
+    fn report(
+        verification: Vec<bool>,
+        total_input: u32,
+        total_output: u32,
+        duration: u64,
+    ) -> Report {
+        Report {
+            name: "task".to_string(),
+            category: "bugfix".to_string(),
+            difficulty: "easy".to_string(),
+            model: "test-model".to_string(),
+            goal: "test".to_string(),
+            summary: ReportSummary {
+                total_input,
+                total_output,
+                total_cached: 0,
+                total_tool_calls: 0,
+            },
+            verification: verification
+                .into_iter()
+                .map(|passed| VerifyResult {
+                    command: "test".to_string(),
+                    passed,
+                })
+                .collect(),
+            total_duration_ms: duration,
+        }
+    }
+
     #[test]
     fn successful_harness_can_report_failed_verification() {
         let report = parse_harness_output(&output(0, VALID_REPORT)).unwrap();
@@ -307,5 +372,43 @@ mod tests {
         let invalid = "<<<HARNESS_JSON_BEGIN>>>\nnot json\n<<<HARNESS_JSON_END>>>";
         let error = parse_harness_output(&output(0, invalid)).unwrap_err();
         assert!(error.contains("Failed to parse JSON"));
+    }
+
+    #[test]
+    fn aggregate_counts_each_outcome_and_only_sums_valid_reports() {
+        let reports = vec![
+            report(vec![true], 10, 5, 100),
+            report(vec![false], 20, 3, 200),
+            report(vec![], 4, 1, 300),
+        ];
+
+        assert_eq!(
+            aggregate(&reports, 2, 5),
+            AggregateSummary {
+                attempted: 5,
+                passed: 1,
+                failed: 1,
+                no_verify: 1,
+                errors: 2,
+                reported_tokens: 43,
+                total_duration_ms: 600,
+            }
+        );
+    }
+
+    #[test]
+    fn aggregate_with_only_errors_does_not_invent_metrics() {
+        assert_eq!(
+            aggregate(&[], 3, 3),
+            AggregateSummary {
+                attempted: 3,
+                passed: 0,
+                failed: 0,
+                no_verify: 0,
+                errors: 3,
+                reported_tokens: 0,
+                total_duration_ms: 0,
+            }
+        );
     }
 }
