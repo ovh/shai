@@ -608,6 +608,46 @@ mod completion_validation_tests {
             } if text == "answer" && reasoning == "pondering"
         ));
     }
+
+    #[tokio::test]
+    async fn empty_choices_are_rejected_by_structured_output_consumer() {
+        use crate::tool::call_structured_output::ToolCallStructuredOutput;
+
+        let body = r#"{
+            "id":"1","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[]
+        }"#;
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = LlmClient {
+            provider: Box::new(OpenAICompatibleProvider::new(
+                "test-key".into(),
+                server.url(),
+            )),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .unwrap();
+
+        let result = client.chat_with_tools_so(request, &ToolBox::new()).await;
+        mock.assert_async().await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "LLM response contains no choices"
+        );
+    }
 }
 
 #[cfg(test)]
