@@ -359,7 +359,14 @@ impl LlmClient {
 
         for attempt in 0..=max_retries {
             match self.provider.chat(request.clone()).await {
-                Ok(response) => return Ok(response.extract_think_content()),
+                Ok(response) => {
+                    // A non-streaming completion must contain at least one choice.
+                    // Downstream tool calling and agent code rely on this invariant.
+                    if response.choices.is_empty() {
+                        return Err("LLM response contains no choices".into());
+                    }
+                    return Ok(response.extract_think_content());
+                }
                 Err(error) => {
                     crate::logging::log_llm_error(&request, &error, self.provider_name());
 
@@ -530,6 +537,76 @@ impl FixMistralAlternating for ChatCompletionParameters {
             i += 1;
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod completion_validation_tests {
+    use super::*;
+
+    async fn request_completion(body: &str) -> Result<ChatCompletionResponse, LlmError> {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = LlmClient {
+            provider: Box::new(OpenAICompatibleProvider::new(
+                "test-key".into(),
+                server.url(),
+            )),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .unwrap();
+
+        let result = client.chat(request).await;
+        mock.assert_async().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn empty_choices_are_rejected() {
+        let body = r#"{
+            "id":"1","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[]
+        }"#;
+
+        let error = request_completion(body)
+            .await
+            .expect_err("an empty completion must not reach agent code");
+        assert_eq!(error.to_string(), "LLM response contains no choices");
+    }
+
+    #[tokio::test]
+    async fn valid_choices_are_preserved() {
+        let body = r#"{
+            "id":"1","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[{"index":0,"message":{
+                "role":"assistant","content":"<think>pondering</think>answer"
+            },"finish_reason":"stop"}]
+        }"#;
+
+        let response = request_completion(body).await.unwrap();
+        assert_eq!(response.choices.len(), 1);
+        assert!(matches!(
+            &response.choices[0].message,
+            ChatMessage::Assistant {
+                content: Some(ChatMessageContent::Text(text)),
+                reasoning_content: Some(reasoning),
+                ..
+            } if text == "answer" && reasoning == "pondering"
+        ));
     }
 }
 
