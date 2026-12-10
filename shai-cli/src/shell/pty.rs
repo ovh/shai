@@ -373,6 +373,21 @@ mod tests {
 
     #[test]
     fn test_drop_does_not_close_reused_master_descriptor() {
+        const CHILD_TEST: &str = "SHAI_PTY_FD_REUSE_CHILD_TEST";
+        if std::env::var_os(CHILD_TEST).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shell::pty::tests::test_drop_does_not_close_reused_master_descriptor",
+                    "--nocapture",
+                ])
+                .env(CHILD_TEST, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "descriptor reuse child test failed");
+            return;
+        }
+
         use std::os::unix::io::{FromRawFd, IntoRawFd};
         use std::os::unix::net::UnixStream;
 
@@ -395,10 +410,12 @@ mod tests {
             assert_eq!(unsafe { libc::dup2(replacement_fd, master_fd) }, master_fd);
             unsafe { libc::close(replacement_fd) };
         }
+        assert_ne!(unsafe { libc::fcntl(master_fd, libc::F_GETFD) }, -1);
 
         drop(manager);
 
         // The replacement remains usable, so Drop did not close a stale fd number.
+        assert_ne!(unsafe { libc::fcntl(master_fd, libc::F_GETFD) }, -1);
         let mut replacement = unsafe { UnixStream::from_raw_fd(master_fd) };
         replacement.write_all(b"still open").unwrap();
         let mut bytes = [0; 10];
