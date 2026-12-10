@@ -372,23 +372,38 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn test_close_fd_invalidates_owner_and_is_idempotent() {
-        use std::os::unix::io::IntoRawFd;
+    fn test_drop_does_not_close_reused_master_descriptor() {
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
         use std::os::unix::net::UnixStream;
 
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut fd = stream.into_raw_fd();
+        let (master, _master_peer) = UnixStream::pair().unwrap();
+        let master_fd = master.into_raw_fd();
+        let mut manager = ShaiPtyManager {
+            master_fd,
+            slave_fd: -1,
+            session_id: "test-session".to_string(),
+            temp_rc_file: None,
+        };
 
-        close_fd(&mut fd);
-        assert_eq!(fd, -1);
+        manager.close_master_fd();
+        assert_eq!(manager.master_fd, -1);
 
-        // EOF confirms that the owned descriptor was actually closed.
-        let mut byte = [0u8; 1];
-        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        // Force the OS to reuse the closed number before the manager is dropped.
+        let (replacement, mut peer) = UnixStream::pair().unwrap();
+        let replacement_fd = replacement.into_raw_fd();
+        if replacement_fd != master_fd {
+            assert_eq!(unsafe { libc::dup2(replacement_fd, master_fd) }, master_fd);
+            unsafe { libc::close(replacement_fd) };
+        }
 
-        close_fd(&mut fd);
-        assert_eq!(fd, -1);
+        drop(manager);
+
+        // The replacement remains usable, so Drop did not close a stale fd number.
+        let mut replacement = unsafe { UnixStream::from_raw_fd(master_fd) };
+        replacement.write_all(b"still open").unwrap();
+        let mut bytes = [0; 10];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"still open");
     }
 
     #[test]
