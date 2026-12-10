@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// JSON output from measurement_harness
 #[derive(Deserialize, Debug)]
@@ -79,9 +79,9 @@ fn build_harness() -> Result<(), String> {
     Ok(())
 }
 
-fn run_benchmark(script_path: &PathBuf, output_dir: &str) -> Option<Report> {
+fn run_benchmark(script_path: &PathBuf, output_dir: &str) -> Result<Report, String> {
     let harness_bin = std::env::current_dir()
-        .ok()?
+        .map_err(|e| format!("Failed to resolve working directory: {}", e))?
         .join("target/debug/examples/measurement_harness");
 
     eprintln!("\n>>> Running {}", script_path.display());
@@ -91,7 +91,15 @@ fn run_benchmark(script_path: &PathBuf, output_dir: &str) -> Option<Report> {
         .arg(output_dir)
         .arg(script_path)
         .output()
-        .ok()?;
+        .map_err(|e| format!("Failed to launch measurement_harness: {}", e))?;
+
+    parse_harness_output(&output)
+}
+
+fn parse_harness_output(output: &Output) -> Result<Report, String> {
+    if !output.status.success() {
+        return Err(format!("measurement_harness exited with {}", output.status));
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -109,19 +117,8 @@ fn run_benchmark(script_path: &PathBuf, output_dir: &str) -> Option<Report> {
         }
     };
 
-    match json_str {
-        Some(json) => match serde_json::from_str::<Report>(json) {
-            Ok(report) => Some(report),
-            Err(e) => {
-                eprintln!("  Failed to parse JSON: {}", e);
-                None
-            }
-        },
-        None => {
-            eprintln!("  Failed to find JSON markers in harness output");
-            None
-        }
-    }
+    let json = json_str.ok_or("Failed to find JSON markers in harness output")?;
+    serde_json::from_str(json).map_err(|e| format!("Failed to parse JSON: {}", e))
 }
 
 fn truncate_str(s: &str, max_len: usize) -> String {
@@ -162,6 +159,7 @@ fn main() {
     eprintln!("Running {} benchmark(s)...\n", scripts.len());
 
     let mut reports = Vec::new();
+    let mut errors = Vec::new();
     for (i, script) in scripts.iter().enumerate() {
         let task_name = script
             .file_stem()
@@ -175,18 +173,22 @@ fn main() {
             scripts.len(),
             script.file_name().unwrap_or_default().to_string_lossy()
         );
-        if let Some(report) = run_benchmark(script, &output_dir) {
-            let total_tokens = report.summary.total_input + report.summary.total_output;
-            eprintln!(
-                "  {} {} | {} tokens | {:.1}s",
-                format_status(&report),
-                truncate_str(&report.name, 30),
-                total_tokens,
-                report.total_duration_ms as f64 / 1000.0,
-            );
-            reports.push(report);
-        } else {
-            eprintln!("  FAILED to produce output");
+        match run_benchmark(script, &output_dir) {
+            Ok(report) => {
+                let total_tokens = report.summary.total_input + report.summary.total_output;
+                eprintln!(
+                    "  {} {} | {} tokens | {:.1}s",
+                    format_status(&report),
+                    truncate_str(&report.name, 30),
+                    total_tokens,
+                    report.total_duration_ms as f64 / 1000.0,
+                );
+                reports.push(report);
+            }
+            Err(error) => {
+                eprintln!("  ERROR: {}", error);
+                errors.push((script, error));
+            }
         }
     }
 
@@ -211,32 +213,99 @@ fn main() {
         );
     }
 
-    // Aggregate stats
-    if !reports.is_empty() {
-        let total_tokens: u32 = reports
-            .iter()
-            .map(|r| r.summary.total_input + r.summary.total_output)
-            .sum();
-        let total_duration: u64 = reports.iter().map(|r| r.total_duration_ms).sum();
-        let passed = reports
-            .iter()
-            .filter(|r| !r.verification.is_empty() && r.verification.iter().all(|v| v.passed))
-            .count();
-        let failed = reports
-            .iter()
-            .filter(|r| !r.verification.is_empty() && !r.verification.iter().all(|v| v.passed))
-            .count();
-        let no_verify = reports.iter().filter(|r| r.verification.is_empty()).count();
-
+    for (script, error) in &errors {
         println!(
-            "\nTotal: {} passed, {} failed, {} no-verify | {} tokens | {:.1}s",
-            passed,
-            failed,
-            no_verify,
-            total_tokens,
-            total_duration as f64 / 1000.0
+            "{:<30} {:<12} {:<10} {:<8} {:>10} {:>10}",
+            script.display(),
+            "-",
+            "-",
+            "ERROR",
+            "-",
+            "-"
         );
+        println!("  {}", error);
     }
 
+    // Aggregate stats: token and duration totals cover valid reports only.
+    let total_tokens: u32 = reports
+        .iter()
+        .map(|r| r.summary.total_input + r.summary.total_output)
+        .sum();
+    let total_duration: u64 = reports.iter().map(|r| r.total_duration_ms).sum();
+    let passed = reports
+        .iter()
+        .filter(|r| !r.verification.is_empty() && r.verification.iter().all(|v| v.passed))
+        .count();
+    let failed = reports
+        .iter()
+        .filter(|r| !r.verification.is_empty() && !r.verification.iter().all(|v| v.passed))
+        .count();
+    let no_verify = reports.iter().filter(|r| r.verification.is_empty()).count();
+
+    println!(
+        "\nTotal: {} attempted, {} passed, {} failed, {} no-verify, {} errors | reported: {} tokens | {:.1}s",
+        scripts.len(),
+        passed,
+        failed,
+        no_verify,
+        errors.len(),
+        total_tokens,
+        total_duration as f64 / 1000.0
+    );
+
     eprintln!("\nResults written to: {}/", run_dir);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    const VALID_REPORT: &str = r#"<<<HARNESS_JSON_BEGIN>>>
+{
+    "name": "task",
+    "category": "bugfix",
+    "difficulty": "easy",
+    "model": "test-model",
+    "goal": "test",
+    "summary": {
+        "total_input": 10,
+        "total_output": 5,
+        "total_cached": 0,
+        "total_tool_calls": 1
+    },
+    "verification": [{"command": "false", "passed": false}],
+    "total_duration_ms": 100
+}
+<<<HARNESS_JSON_END>>>"#;
+
+    fn output(code: i32, stdout: &str) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn successful_harness_can_report_failed_verification() {
+        let report = parse_harness_output(&output(0, VALID_REPORT)).unwrap();
+        assert_eq!(format_status(&report), "FAIL");
+    }
+
+    #[test]
+    fn nonzero_exit_rejects_even_valid_json() {
+        let error = parse_harness_output(&output(1, VALID_REPORT)).unwrap_err();
+        assert!(error.contains("measurement_harness exited"));
+    }
+
+    #[test]
+    fn missing_and_invalid_reports_are_errors() {
+        let error = parse_harness_output(&output(0, "no report")).unwrap_err();
+        assert!(error.contains("JSON markers"));
+
+        let invalid = "<<<HARNESS_JSON_BEGIN>>>\nnot json\n<<<HARNESS_JSON_END>>>";
+        let error = parse_harness_output(&output(0, invalid)).unwrap_err();
+        assert!(error.contains("Failed to parse JSON"));
+    }
 }
