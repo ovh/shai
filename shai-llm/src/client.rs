@@ -352,9 +352,17 @@ impl LlmClient {
         &self,
         request: ChatCompletionParameters,
     ) -> Result<ChatCompletionResponse, LlmError> {
+        self.chat_with_max_retries(request, Self::max_retries_from_env())
+            .await
+    }
+
+    async fn chat_with_max_retries(
+        &self,
+        request: ChatCompletionParameters,
+        max_retries: usize,
+    ) -> Result<ChatCompletionResponse, LlmError> {
         let request = request.fix_mistral_alternating();
 
-        let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
 
         for attempt in 0..=max_retries {
@@ -818,5 +826,50 @@ mod retry_logic {
         assert!(!LlmClient::is_retryable_error(&auth));
         let server = boxed(ChatError::Api(APIError::ServerError("boom".into())));
         assert!(LlmClient::is_retryable_error(&server));
+    }
+}
+
+#[cfg(test)]
+mod anthropic_retry_tests {
+    use super::*;
+
+    async fn assert_attempt_count(status: usize, expected_attempts: usize) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/messages")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_header("retry-after", "0")
+            .with_body(r#"{"type":"error","error":{"message":"mock error"}}"#)
+            .expect(expected_attempts)
+            .create_async()
+            .await;
+        let client = LlmClient {
+            provider: Box::new(AnthropicProvider::with_base_url(
+                "test-key".into(),
+                format!("{}/v1", server.url()),
+            )),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("claude-test".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .unwrap();
+
+        assert!(client.chat_with_max_retries(request, 3).await.is_err());
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn auth_error_makes_one_loopback_request() {
+        assert_attempt_count(401, 1).await;
+    }
+
+    #[tokio::test]
+    async fn rate_limit_makes_initial_attempt_plus_three_retries() {
+        assert_attempt_count(503, 4).await;
     }
 }
