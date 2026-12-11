@@ -47,6 +47,8 @@ async fn run_command(
 ) -> Option<String> {
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]);
+    // Dropping the output future on timeout must not leave the verifier running.
+    cmd.kill_on_drop(true);
 
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
@@ -202,6 +204,36 @@ mod tests {
             timeout_secs: 10,
             commands: map,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_timeout_stops_verification_process() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let working_dir = Some(dir.path().to_string_lossy().to_string());
+        let args = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf started > started; sleep 2; printf survived > survived".to_string(),
+        ];
+
+        let diagnostic = run_command(&args, "test", &working_dir, 1)
+            .await
+            .expect("timeout must produce diagnostics");
+
+        assert!(diagnostic.contains("timed out after 1s"), "{diagnostic}");
+        assert!(
+            dir.path().join("started").exists(),
+            "verifier must have started"
+        );
+
+        // Give the original, uncancelled shell enough time to finish its sleep
+        // and write the marker. A killed shell cannot execute that final command.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !dir.path().join("survived").exists(),
+            "verification process continued executing after timeout"
+        );
     }
 
     #[tokio::test]
