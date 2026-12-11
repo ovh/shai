@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use openai_dive::v1::resources::chat::ChatMessage;
-use shai_llm::ToolCallMethod;
+use shai_llm::{LlmClient, ToolCallMethod};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -18,6 +18,9 @@ pub struct ThinkerContext {
     pub active_prompts: Vec<String>,
     pub tool_call_metadata:
         Arc<RwLock<std::collections::HashMap<String, crate::agent::agent::ToolCallInfo>>>,
+    /// A note from the session's advisor for this step only, already framed
+    /// as advice. It is not part of the trace.
+    pub advisor_note: Option<String>,
 }
 
 /// Read-only snapshot of tool call budget state, passed to the brain
@@ -115,4 +118,27 @@ pub trait Brain: Send + Sync {
         context: ThinkerContext,
         budget: ToolBudgetRef,
     ) -> Result<ThinkerDecision, AgentError>;
+
+    /// Continue on another model: replace the client and the model name this
+    /// brain sends its requests with, and keep everything else.
+    ///
+    /// Returns false, and changes nothing, when the brain cannot do that,
+    /// which is the default. The agent calls this between two steps, never
+    /// while `next_step` is running.
+    fn switch_model(&mut self, _llm: Arc<LlmClient>, _model: String) -> bool {
+        false
+    }
+
+    /// Whether [`Brain::switch_model`] would succeed. Asked before a handoff
+    /// is armed, so that one which could never happen is refused up front.
+    fn can_switch_model(&self) -> bool {
+        false
+    }
+
+    /// Whether this brain shows [`ThinkerContext::advisor_note`] to its
+    /// model. Asked before an advisor is attached: one whose notes would be
+    /// dropped is refused up front.
+    fn takes_advisor_notes(&self) -> bool {
+        false
+    }
 }

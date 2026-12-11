@@ -1,3 +1,5 @@
+use crate::agent::actions::advisor::AdvisorSession;
+use crate::agent::prewalk::{Prewalk, PrewalkSignals};
 use crate::agent::ClaimManager;
 use crate::tools::fs::operation_log::FsOperationLog;
 use crate::tools::AnyTool;
@@ -157,6 +159,8 @@ pub struct ToolContext {
     pub working_dir: Option<String>,
     pub todo_storage: Arc<crate::tools::todo::TodoStorage>,
     pub fs_operation_log: Arc<FsOperationLog>,
+    /// What tool calls have done so far that matters to a prewalk handoff
+    pub(crate) prewalk_signals: Arc<PrewalkSignals>,
     // Caching & budget
     pub tool_cache: ToolCache,
     pub tool_budget: ToolBudget,
@@ -181,6 +185,20 @@ pub struct AgentCore {
 
     /// shared tool execution context
     pub tool_ctx: ToolContext,
+
+    /// handoff to another model, while one is armed (see `agent::prewalk`)
+    pub(crate) prewalk: Option<Prewalk>,
+
+    /// second model reviewing this session's steps, if any
+    pub(crate) advisor: Option<AdvisorSession>,
+
+    /// Provider and MCP values this agent was built with, so an advisor can
+    /// keep them out of what it is sent. Never logged.
+    pub(crate) redaction_secrets: Vec<(String, String)>,
+
+    /// Next advisor review ID, kept at the agent level so that reattaching
+    /// the advisor does not reuse IDs of reviews that may still complete.
+    pub(crate) next_review_id: u64,
 }
 
 pub struct AgentSocket {
@@ -230,9 +248,14 @@ impl AgentCore {
                 working_dir,
                 todo_storage,
                 fs_operation_log,
+                prewalk_signals: Arc::new(PrewalkSignals::default()),
                 tool_cache,
                 tool_budget,
             },
+            prewalk: None,
+            advisor: None,
+            redaction_secrets: Vec::new(),
+            next_review_id: 0,
         }
     }
 
@@ -331,8 +354,14 @@ impl AgentCore {
         self.assert_socket_created();
         let mut rx = self.tool_ctx.public_event_tx.as_ref().unwrap().subscribe();
         _ = tokio::spawn(async move {
-            while let Ok(e) = rx.recv().await {
-                handler(e);
+            loop {
+                match rx.recv().await {
+                    Ok(event) => handler(event),
+                    // A handler that fell behind misses the events it was too
+                    // slow for, and goes on with the next ones.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
         self
@@ -346,8 +375,14 @@ impl AgentCore {
         self.assert_socket_created();
         let mut rx = self.tool_ctx.public_event_tx.as_ref().unwrap().subscribe();
         _ = tokio::spawn(async move {
-            while let Ok(event) = rx.recv().await {
-                handler.handle_event(event).await;
+            loop {
+                match rx.recv().await {
+                    Ok(event) => handler.handle_event(event).await,
+                    // A handler that fell behind has missed events. That is
+                    // no reason to deliver none of the later ones.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
         self
@@ -555,7 +590,7 @@ impl AgentCore {
                     .and({
                         // Remove trailing assistant messages and tool calls to re-think
                         // from the last user message
-                        {
+                        let rewound_to = {
                             let mut trace = self.tool_ctx.trace.write().await;
                             while let Some(msg) = trace.last() {
                                 match msg {
@@ -565,7 +600,9 @@ impl AgentCore {
                                     }
                                 }
                             }
-                        }
+                            trace.len()
+                        };
+                        self.advisor_rewound(rewound_to);
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
                     })
