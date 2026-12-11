@@ -152,15 +152,8 @@ impl AgentCore {
         let results = self.tool_ctx.internal_tx.clone();
         let cancellation_token = CancellationToken::new();
         let cancelled = cancellation_token.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                outcome = tokio::time::timeout(review_timeout, reviewer.review(&digest)) => {
-                    let outcome = outcome
-                        .unwrap_or_else(|_| Err("the review took too long".to_string()));
-                    let _ = results.send(InternalAgentEvent::AdvisorCompleted { review_id, outcome });
-                }
-                _ = cancelled.cancelled() => {}
-            }
+        spawn_review(review_id, results, cancelled, review_timeout, async move {
+            reviewer.review(&digest).await
         });
 
         self.set_state(InternalAgentState::Processing {
@@ -171,7 +164,47 @@ impl AgentCore {
         .await;
         true
     }
+}
 
+/// Run one review in the background and tell the agent how it ended.
+///
+/// The review runs in its own task, bounded by `review_timeout` and dropped
+/// when `cancelled` fires; a cancelled review sends nothing, since the
+/// request that cancelled it has already moved the agent on. If that task
+/// ends without a result, as when the review panics, the agent would keep
+/// waiting in `Processing{"advisor"}` until the user cancels. So the task is
+/// watched, and such an end is reported as a failed review instead.
+fn spawn_review<F>(
+    review_id: u64,
+    results: tokio::sync::broadcast::Sender<InternalAgentEvent>,
+    cancelled: CancellationToken,
+    review_timeout: std::time::Duration,
+    review: F,
+) where
+    F: std::future::Future<Output = Result<Option<AdvisorNote>, String>> + Send + 'static,
+{
+    let watched = results.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            outcome = tokio::time::timeout(review_timeout, review) => {
+                let outcome = outcome
+                    .unwrap_or_else(|_| Err("the review took too long".to_string()));
+                let _ = results.send(InternalAgentEvent::AdvisorCompleted { review_id, outcome });
+            }
+            _ = cancelled.cancelled() => {}
+        }
+    });
+    tokio::spawn(async move {
+        if task.await.is_err() {
+            let _ = watched.send(InternalAgentEvent::AdvisorCompleted {
+                review_id,
+                outcome: Err("the review failed".to_string()),
+            });
+        }
+    });
+}
+
+impl AgentCore {
     /// Take the result of a review and let the agent continue.
     pub(crate) async fn finish_advisor_review(
         &mut self,
@@ -315,5 +348,69 @@ mod tests {
             .expect("the coder brain takes advisor notes");
         assert_eq!(agent.next_review_id, 7);
         assert!(agent.has_advisor());
+    }
+
+    async fn advisor_results(
+        rx: &mut tokio::sync::broadcast::Receiver<InternalAgentEvent>,
+    ) -> Vec<(u64, Result<Option<AdvisorNote>, String>)> {
+        let mut results = Vec::new();
+        // The first result, then whatever else follows shortly after.
+        if let Ok(Ok(InternalAgentEvent::AdvisorCompleted { review_id, outcome })) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await
+        {
+            results.push((review_id, outcome));
+        }
+        while let Ok(Ok(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            if let InternalAgentEvent::AdvisorCompleted { review_id, outcome } = event {
+                results.push((review_id, outcome));
+            }
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn a_review_that_panics_is_reported_as_a_failed_review() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        spawn_review(
+            7,
+            tx,
+            CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+            async { panic!("the review task panics") },
+        );
+        assert_eq!(
+            advisor_results(&mut rx).await,
+            vec![(7, Err("the review failed".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_that_returns_is_reported_once_and_a_cancelled_one_not_at_all() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        spawn_review(
+            8,
+            tx,
+            CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+            async { Ok(Some(a_note())) },
+        );
+        assert_eq!(
+            advisor_results(&mut rx).await,
+            vec![(8, Ok(Some(a_note())))]
+        );
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let cancelled = CancellationToken::new();
+        spawn_review(
+            9,
+            tx,
+            cancelled.clone(),
+            std::time::Duration::from_secs(5),
+            std::future::pending(),
+        );
+        cancelled.cancel();
+        assert_eq!(advisor_results(&mut rx).await, vec![]);
     }
 }
