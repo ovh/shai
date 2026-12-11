@@ -157,7 +157,11 @@ impl ModalEnvs {
             }
             KeyCode::BackTab => {
                 if !self.input_fields.is_empty() {
-                    self.current_field = (self.current_field - 1) % self.input_fields.len();
+                    self.current_field = if self.current_field == 0 {
+                        self.input_fields.len() - 1
+                    } else {
+                        self.current_field - 1
+                    };
                 }
                 NavAction::None
             }
@@ -293,6 +297,56 @@ impl ModalEnvs {
                 _ => Style::default().fg(Color::DarkGray),
             };
             frame.render_widget(Paragraph::new(help_text).style(help_style), *help_area);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use shai_llm::provider::EnvVar;
+
+    fn modal_with_fields(count: usize) -> ModalEnvs {
+        let provider = ProviderInfo {
+            name: "test",
+            display_name: "Test provider",
+            env_vars: (0..count)
+                .map(|index| EnvVar::required(&format!("TEST_FIELD_{index}"), "Test field"))
+                .collect(),
+        };
+        ModalEnvs::new(ShaiConfig::default(), vec![provider.clone()], provider)
+    }
+
+    #[tokio::test]
+    async fn backtab_wraps_and_moves_backwards() {
+        let mut modal = modal_with_fields(3);
+        for expected in [2, 1, 0, 2] {
+            let action = modal
+                .handle_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+                .await;
+            assert!(matches!(action, NavAction::None));
+            assert_eq!(modal.current_field, expected);
+        }
+
+        modal
+            .handle_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await;
+        assert_eq!(modal.current_field, 0);
+    }
+
+    #[tokio::test]
+    async fn tab_navigation_handles_empty_and_single_field_forms() {
+        for count in [0, 1] {
+            let mut modal = modal_with_fields(count);
+            for (code, modifiers) in [
+                (KeyCode::BackTab, KeyModifiers::SHIFT),
+                (KeyCode::Tab, KeyModifiers::NONE),
+            ] {
+                let action = modal.handle_event(KeyEvent::new(code, modifiers)).await;
+                assert!(matches!(action, NavAction::None));
+                assert_eq!(modal.current_field, 0);
+            }
         }
     }
 }
