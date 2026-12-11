@@ -39,6 +39,9 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
   },
   "prewalk": {
     "into": "planner"
+  },
+  "advisor": {
+    "enabled": false
   }
 }
 ```
@@ -52,6 +55,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `mcp_configs` | object&lt;string, object&gt; | MCP server configurations |
 | `roles` | object&lt;string, string&gt; | Optional. Named secondary models, see [Roles](#roles) |
 | `prewalk` | object | Optional. One-shot handoff to another model, see [Prewalk](#prewalk) |
+| `advisor` | object | Optional. Second model that reviews the agent's steps, see [Advisor](#advisor) |
 
 ### ProviderConfig
 
@@ -129,6 +133,50 @@ What to expect:
 - **An agent that could never trigger it is not armed.** The handoff needs the built-in `todo_write` tool and at least one of `write` and `edit`. If the agent's tools leave them out (`--tools`, `--remove`, a custom agent), Shai says `prewalk not armed` with the reason, in the same place as the armed notice, and the session runs on its own model. Tools of the same names served by an MCP server do not count.
 - **The configuration is followed.** Each time the TUI starts an agent (after `/auth`, when you pick another agent, when you restore a conversation), a handoff that is still to come is resolved again against the configuration as it is then. If it no longer resolves, the handoff is given up with a `prewalk disarmed` line; it is never sent to credentials or an endpoint you have just removed.
 - If the target's provider rejects the request after the switch (for example because the model name is wrong, or it does not accept the conversation another provider produced), that error is shown and the session stays on the target.
+
+## Advisor
+
+The advisor is a second model that looks over the agent's shoulder. After some of the agent's steps it is shown what the agent just did, and it may answer with one short note rated `nit`, `concern` or `blocker`. The agent sees the note at its next step and you see it too. It is advice: the agent weighs it, and nothing is approved, blocked or changed by it.
+
+It is off by default and always runs on the model of the role named `advisor`:
+
+```jsonc
+"roles": { "advisor": "openai/gpt-4o-mini" },
+"advisor": { "enabled": true, "max_calls": 10, "cooldown_turns": 2 }
+```
+
+```bash
+shai --advisor                 # for one session, with the limits from the config or the defaults
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `false` | Run the advisor in every session. `--advisor` turns it on for one |
+| `max_calls` | `10` | Most reviews in one session (1 to 10000) |
+| `cooldown_turns` | `2` | Steps skipped after each review, so that it does not comment on every step (1 to 10000) |
+
+What it can and cannot do:
+
+- **It only reads, and only the working directory.** Its tools are `read`, `ls`, `find` and `grep`. This list is fixed in the code and is not the agent's toolbox: there is no `bash`, `write`, `edit` or `fetch` for it to call, and it cannot be given more by configuration. Paths are resolved, symlinks included, and refused if they leave the directory the session runs in. A path that points outside gets the same refusal whether or not anything is there.
+- **It is kept away from secrets.** Three things work together, and none of them is a guarantee:
+  - *Files it may not open.* Files that usually hold credentials are refused even inside the working directory: `.env` files and `.envrc` (templates such as `.env.example` stay readable), key and certificate files, `.netrc`, `.npmrc`, Terraform state and variables, shell histories, data files named after secrets, credentials or passwords (with or without a leading dot), the backup and editor copies of all of these (`.bak`, `.old`, `.orig`, `.swp`, `~`), and the `.git`, `.shai`, `.ssh`, `.aws`, `.kube` and similar folders. Below a folder named after secrets, credentials or passwords, only source code, markup and documentation are read: a `Cargo.toml`, a `prod.kubeconfig` or a file without an extension there is refused. The places where Shai is told to keep its own records (`SHAI_*_FOLDER`, `SHAI_*_DIR`, and `SHAI_LOG_FILE` with its rotated copies) are refused whatever they are called, also when they are created after the session has started. A search says how many entries it skipped for these reasons, so that "no match" is not read as "not there". A session that asks for the advisor does not start inside one of the folders above (see below).
+  - *What it is shown.* Its instructions are fixed text with nothing about your machine or environment. It sees only your latest request and the agent's steps since its previous review.
+  - *Redaction.* Everything sent to it is redacted first, and redacted before the advisor's own size limits are applied, so those limits do not leave half a secret behind. (A file is read up to 256 KiB before it is redacted; what is left at that cut of a known value, from its fourth character on, is removed.)
+    - Replaced wherever they appear: the settings of every provider in this config file (a base URL gives up its user, password and query values and keeps its host), what the configured MCP servers are given to authenticate (access tokens, the credentials in their addresses including a token in the path, and the values of credential-named options and variables of a server started as a command), and every value of the process environment that is not plainly harmless. Kept from the environment: values shorter than 8 characters or without a letter or digit, a short list of variables such as `HOME`, `PWD`, `USER` and `LANG`, and, under a name that does not look like a credential's, locale variables, paths that exist, numbers, single plain words and parts of the working directory's path. Everything else in the environment is treated as a secret, whatever its variable is called. A known value is also found as programs write it: with JSON escapes (`\uXXXX` in either case, `\/`), escaped for HTML, percent-encoded, or as a JSON number in any of its forms.
+    - Replaced by their shape: private key blocks (PEM and armored PGP) and the private lines of PuTTY key files, bearer and basic tokens, well-known token prefixes, the user part of URLs, the value after `--password`, `--token` and similar options.
+    - Replaced by their name: the value in `NAME=value`, `name: "value"`, `name := "value"`, typed declarations, JSON written inside a string (`\"password\":\"...\"`) and the like, when the name says password, secret, token, the key of an account or service (`AccountKey`, `client-key-data`) or similar and the value is a literal; a value written as a YAML block or a heredoc under such a name; the value handed over by `define('DB_PASSWORD', ...)`, `setenv`, `setProperty`, a setter such as `setPassword(...)`, an element such as `<password>...</password>`, `<add key="Password" value="..."/>`, and SQL's `IDENTIFIED BY '...'` or `PASSWORD '...'`; and the whole value of `Authorization`, `Cookie` and similar headers.
+  - *Limits.* Redaction by shape and by name is a set of rules of thumb. A value shorter than 8 characters is only caught where a shape or a name gives it away. Not caught: a secret in a file the rules above do not refuse, under a name and in a shape they do not know; under a secret-looking name, a number, a value written like an expression (with brackets, a leading `$` or `&`, a leading `*` or `!` unless it follows `name=` directly, or dots between names), a single plain word after `name = ` with blanks around the sign, and a single plain word after `name:` that does not stand alone at the start of its line; credentials given through short options such as `-pSECRET`; arguments of an MCP server started as a command, other than the ones named above. The rules lean towards removing too much, so a `[redacted]` in what the advisor reads is not always a credential, at the start of a line a value of several plain words takes the rest of the line with it, and code that names both the opening and the closing marker of a private key loses what stands between them. If the working directory holds files with secrets these rules would miss, do not use the advisor on a provider you would not show them to.
+- **It cannot act on the session.** It never answers a permission prompt and is never asked whether a tool may run. Its note is not stored in the conversation or in saved sessions: it is attached once, to the end of the last tool result the agent reads at its next step, inside fixed text that says it is automated advice and not an instruction. A note is one line of at most 400 plain characters, without square brackets or invisible characters, and a character outside the allowed set shows as `?`; a reply in any other form is dropped. The note is handed over once: if the request that carries it fails or is interrupted, it is not repeated, though you have still seen it. (If you turn on request logging, the note is in those logs like the rest of the request.)
+- **It is bounded.** At most `max_calls` reviews per session, with `cooldown_turns` steps skipped after each; both hold across the agents one TUI session starts. One review may take at most 90 seconds, 6 model calls (each of which the client may retry, like any request) and 8 file lookups. A review that fails or times out is dropped and the agent carries on, and the steps it was about are shown again to the next one. After two failures in a row the advisor is switched off for the rest of the session, and you are told. A review you interrupt, by typing or by stopping the agent, still counts towards `max_calls`.
+
+If the advisor is asked for and cannot be set up, the session does not start: a missing or unresolvable `advisor` role, a limit out of range, or a working directory inside one of the folders the advisor never enters is an error (exit status 2). It never falls back to the session's own model. The advisor model must accept tool calls: the first review request always offers the four tools, and a text-only model fails those reviews and is switched off after two consecutive failures. An `advisor` section that is invalid or written twice stops every session, asked for or not, since it cannot be read to find out. As with [prewalk](#prewalk), a config file that exists and cannot be read stops the session too.
+
+Two cases where a session runs without an advisor that was asked for, and says so:
+
+- **An agent that would not pass the notes on.** If the agent a session runs does not show advisor notes to its model, the advisor is not attached to it and Shai prints `advisor not attached` with the reason, instead of paying for reviews nobody reads.
+- **The configuration is followed.** Each time the TUI starts an agent (after `/auth`, when you pick another agent, when you restore a conversation), the advisor is set up again from the configuration as it is then, keeping what the session has already spent: its model, its limits and the credentials it must not be sent all come from the config as it is now. If the `advisor` role no longer resolves, the advisor is switched off with an `advisor off` line; it is never left on credentials or an endpoint you have just removed. An advisor that was off when the session started is not turned on this way. One that was switched off after failed reviews stays off for the agents started later. One that has used all its reviews is set up again when the next agent starts with a `max_calls` above the reviews already made. If an agent starts while it has no reviews left, it is dropped and stays off for the rest of the session. Each time it is switched off, one line says so.
+
+Not covered: a step in which a tool call was denied, and the agent's final answer, are not reviewed. In headless mode with both `-p` and piped input, the advisor is shown both as the request. HTTP server mode does not use the advisor.
 
 ## Management
 
