@@ -160,12 +160,11 @@ impl FileSuggestion {
         let chars: Vec<char> = line.chars().collect();
         let col_safe = col.min(chars.len());
 
-        let before_cursor: String = chars.iter().take(col_safe).collect();
-        if let Some(at_pos) = before_cursor.rfind('@') {
-            let after_at: String = before_cursor.chars().skip(at_pos + 1).collect();
+        let before_cursor = &chars[..col_safe];
+        if let Some(at_pos) = before_cursor.iter().rposition(|&ch| ch == '@') {
+            let after_at: String = before_cursor[at_pos + 1..].iter().collect();
             if !after_at.contains(' ') {
-                let at_char_pos = before_cursor.chars().take(at_pos).count();
-                return Some((at_char_pos, after_at));
+                return Some((at_pos, after_at));
             }
         }
         None
@@ -364,6 +363,44 @@ mod tests {
         let fs = FileSuggestion::new();
         assert!(!fs.is_active());
         assert_eq!(fs.height(), 0);
+    }
+
+    #[test]
+    fn file_search_uses_character_offsets() {
+        for (prefix, query) in [
+            ("read ", "main.rs"),
+            ("Vérifie ", "résumé"),
+            ("Привет ", "файл"),
+            ("🦀 ", "世界"),
+            ("@old then ", ""),
+        ] {
+            let line = format!("{prefix}@{query}");
+            let mut input = TextArea::new(vec![line]);
+            input.move_cursor(ratatui_textarea::CursorMove::End);
+
+            assert_eq!(
+                FileSuggestion::detect_file_search(&input),
+                Some((prefix.chars().count(), query.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn file_search_respects_cursor_and_spaces() {
+        let prefix = "Vérifie ";
+        let query = "résumé";
+        let mut input = TextArea::new(vec![format!("{prefix}@{query} then explain")]);
+        input.move_cursor(ratatui_textarea::CursorMove::Jump(
+            0,
+            (prefix.chars().count() + 1 + query.chars().count()) as u16,
+        ));
+        assert_eq!(
+            FileSuggestion::detect_file_search(&input),
+            Some((prefix.chars().count(), query.to_string()))
+        );
+
+        input.move_cursor(ratatui_textarea::CursorMove::End);
+        assert_eq!(FileSuggestion::detect_file_search(&input), None);
     }
 
     #[test]

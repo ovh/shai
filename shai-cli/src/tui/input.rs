@@ -289,7 +289,7 @@ impl InputArea<'_> {
             let cursor = self.input.cursor();
             let _row = cursor.0;
 
-            let chars_to_delete = 1 + search_text.len();
+            let chars_to_delete = 1 + search_text.chars().count();
 
             self.input.move_cursor(ratatui_textarea::CursorMove::Head);
             for _ in 0..at_pos {
@@ -611,6 +611,48 @@ impl InputArea<'_> {
         // help
         if let Some(help) = &self.help {
             help.draw(f, help_area, &self.palette);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::theme::Theme;
+    use ratatui_textarea::CursorMove;
+
+    #[test]
+    fn file_completion_preserves_surrounding_unicode_text() {
+        for (prefix, query, path) in [
+            ("read ", "main", "./main.rs"),
+            ("Vérifie ", "résumé", "./résumé.md"),
+            ("Прочитай ", "файл", "./файл.txt"),
+            ("🦀 ", "世界", "./世界.rs"),
+            ("read ", "résumé", "./résumé.md"),
+        ] {
+            let mut area = InputArea::new(Theme::Dark.palette());
+            area.input = TextArea::new(vec![
+                "first line".to_string(),
+                format!("{prefix}@{query} then explain"),
+                "last line".to_string(),
+            ]);
+            area.input.move_cursor(CursorMove::Jump(
+                1,
+                (prefix.chars().count() + 1 + query.chars().count()) as u16,
+            ));
+
+            area.replace_file_search(path);
+
+            let expected = vec![
+                "first line".to_string(),
+                format!("{prefix}{path} then explain"),
+                "last line".to_string(),
+            ];
+            assert_eq!(area.input.lines(), expected.as_slice());
+            assert_eq!(
+                area.input.cursor(),
+                (1, prefix.chars().count() + path.chars().count())
+            );
         }
     }
 }
