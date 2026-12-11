@@ -125,10 +125,44 @@ fn run_benchmark(script_path: &PathBuf, output_dir: &str) -> Option<Report> {
 }
 
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len - 3])
+    if s.chars().count() <= max_len {
+        return s.to_string();
+    }
+
+    if max_len <= 3 {
+        return ".".repeat(max_len);
+    }
+
+    let prefix: String = s.chars().take(max_len - 3).collect();
+    format!("{}...", prefix)
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::truncate_str;
+
+    #[test]
+    fn preserves_strings_that_fit() {
+        assert_eq!(truncate_str("hello", 5), "hello");
+        assert_eq!(truncate_str("résumé", 6), "résumé");
+        assert_eq!(truncate_str("世界", 2), "世界");
+        assert_eq!(truncate_str("", 0), "");
+    }
+
+    #[test]
+    fn truncates_on_character_boundaries() {
+        assert_eq!(truncate_str("abcdefgh", 5), "ab...");
+        assert_eq!(truncate_str("éééééé", 4), "é...");
+        assert_eq!(truncate_str("Привет", 5), "Пр...");
+        assert_eq!(truncate_str("世界你好啊", 4), "世...");
+        assert_eq!(truncate_str("🦀🐱🐶🐰🐮", 4), "🦀...");
+    }
+
+    #[test]
+    fn handles_limits_smaller_than_ellipsis() {
+        for limit in 0..=3 {
+            assert_eq!(truncate_str("abcdef", limit), ".".repeat(limit));
+        }
     }
 }
 
