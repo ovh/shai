@@ -1,5 +1,6 @@
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use shai_llm::LlmClient;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -34,6 +35,7 @@ pub struct AgentBuilder {
     pub working_dir: Option<String>,
     pub todo_storage: Option<Arc<TodoStorage>>,
     pub mcp_status: Vec<McpServerStatus>,
+    redaction_secrets: Vec<(String, String)>,
 }
 
 impl AgentBuilder {
@@ -96,6 +98,7 @@ impl AgentBuilder {
             working_dir: None,
             todo_storage: None,
             mcp_status: Vec::new(),
+            redaction_secrets: Vec::new(),
         }
     }
 
@@ -118,6 +121,7 @@ impl AgentBuilder {
             working_dir: parent.working_dir.clone(),
             todo_storage: Some(parent.todo_storage.clone()),
             mcp_status: Vec::new(),
+            redaction_secrets: Vec::new(),
         }
     }
 
@@ -206,7 +210,7 @@ impl AgentBuilder {
             .todo_storage
             .unwrap_or_else(|| Arc::new(TodoStorage::new()));
 
-        AgentCore::new(
+        let mut agent = AgentCore::new(
             self.session_id.clone(),
             self.brain,
             self.trace,
@@ -217,7 +221,9 @@ impl AgentBuilder {
             self.fs_operation_log,
             self.working_dir,
             todo_storage,
-        )
+        );
+        agent.redaction_secrets = self.redaction_secrets;
+        agent
     }
 
     /// Create an AgentBuilder from an AgentConfig
@@ -270,6 +276,7 @@ impl AgentBuilder {
         builder.verification_config = config.verification.clone();
         builder.fs_operation_log = fs_log;
         builder.mcp_status = mcp_status;
+        builder.redaction_secrets = agent_redaction_secrets(&config, |key| std::env::var(key).ok());
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)
@@ -508,5 +515,104 @@ impl AgentBuilder {
         // SSE and Stdio don't need OAuth handling for now
 
         Ok(config_changed)
+    }
+}
+
+/// Provider credential names read when a client is built.
+fn provider_credential_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "openai_compatible" => &["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
+        "ollama" => &["OLLAMA_API_KEY", "OLLAMA_BASE_URL"],
+        "ovhcloud" => &["OVH_API_KEY", "OVH_BASE_URL"],
+        _ => &[],
+    }
+}
+
+/// Provider and MCP values an advisor should keep out of what it is sent.
+///
+/// [`LlmClient::create_provider`] takes a credential from the agent's
+/// `env_vars` and, when it is missing there, from the environment. The same
+/// lookup is done here, through `env`, so that a value the client was
+/// actually built with is known even when the agent file leaves it out.
+fn agent_redaction_secrets(
+    config: &AgentConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let entry: &HashMap<String, String> = &config.llm_provider.env_vars;
+    let mut secrets: Vec<(String, String)> = entry
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for key in provider_credential_names(&config.llm_provider.provider) {
+        let value = entry.get(*key).cloned().or_else(|| env(key));
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            if !secrets.iter().any(|(_, existing)| *existing == value) {
+                secrets.push(((*key).to_string(), value));
+            }
+        }
+    }
+    for mcp in config.tools.mcp.values() {
+        for (name, value) in crate::advisor::mcp_settings(&mcp.config) {
+            secrets.push((name.to_string(), value));
+        }
+    }
+    secrets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named_openai(env_vars: serde_json::Value) -> AgentConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "reviewer",
+            "description": "has its own provider",
+            "llm_provider": {
+                "provider": "openai",
+                "env_vars": env_vars,
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }
+        }))
+        .expect("named openai agent should deserialize")
+    }
+
+    #[test]
+    fn a_named_agents_environment_key_is_collected_for_redaction() {
+        const KEY: &str = "OPENAI_API_KEY";
+        const VALUE: &str = "user-env-key-for-advisor-redaction";
+        let config = named_openai(serde_json::json!({}));
+
+        let secrets =
+            agent_redaction_secrets(&config, |key| (key == KEY).then(|| VALUE.to_string()));
+
+        assert!(
+            secrets
+                .iter()
+                .any(|(name, value)| name == KEY && value == VALUE),
+            "a key taken from the environment must be kept out of what the advisor is sent; known names: {:?}",
+            secrets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_agents_own_key_wins_over_the_environment_and_is_kept_once() {
+        const KEY: &str = "OPENAI_API_KEY";
+        let config = named_openai(serde_json::json!({ KEY: "from-the-agent-file" }));
+
+        let secrets =
+            agent_redaction_secrets(&config, |_| Some("from-the-environment".to_string()));
+
+        let values: Vec<&str> = secrets
+            .iter()
+            .filter(|(name, _)| name == KEY)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(values, vec!["from-the-agent-file"]);
     }
 }
