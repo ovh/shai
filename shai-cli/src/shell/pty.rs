@@ -14,6 +14,15 @@ extern crate libc;
 
 static MASTER_FD: AtomicI32 = AtomicI32::new(-1);
 
+// Invalidate the owning slot before closing, so later cleanup cannot close
+// a descriptor number that the OS may have reused.
+fn close_fd(fd: &mut RawFd) {
+    let fd = std::mem::replace(fd, -1);
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+}
+
 extern "C" fn handle_sigwinch(_: libc::c_int) {
     let master_fd = MASTER_FD.load(Ordering::Relaxed);
     if master_fd != -1 {
@@ -110,6 +119,18 @@ impl ShaiPtyManager {
         Ok((master_fd, slave_fd))
     }
 
+    fn close_master_fd(&mut self) {
+        if self.master_fd >= 0 {
+            let _ = MASTER_FD.compare_exchange(
+                self.master_fd,
+                -1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        close_fd(&mut self.master_fd);
+    }
+
     pub fn start_session(
         &mut self,
         shell: Shell,
@@ -130,7 +151,7 @@ impl ShaiPtyManager {
             self.setup_child_process(shell, quiet);
         } else if pid > 0 {
             // PARENT: Handle I/O and run buffer server
-            unsafe { libc::close(self.slave_fd) };
+            close_fd(&mut self.slave_fd);
 
             let io_server = ShaiSessionServer::new(&self.session_id, 100, 1000);
             io_server.start()?;
@@ -139,16 +160,12 @@ impl ShaiPtyManager {
 
             self.handle_io_forwarding(io_server, pid)?;
 
-            MASTER_FD.store(-1, Ordering::Relaxed);
-            unsafe { libc::close(self.master_fd) };
+            self.close_master_fd();
             terminal.restore();
         } else {
             // FORK FAILED
-            unsafe {
-                libc::close(self.master_fd);
-                libc::close(self.slave_fd);
-            };
-            MASTER_FD.store(-1, Ordering::Relaxed);
+            self.close_master_fd();
+            close_fd(&mut self.slave_fd);
             terminal.restore();
             return Err("Fork failed".into());
         }
@@ -339,12 +356,8 @@ impl Drop for ShaiPtyManager {
         if let Some(temp_path) = &self.temp_rc_file {
             let _ = std::fs::remove_file(temp_path);
         }
-        if self.master_fd >= 0 {
-            unsafe { libc::close(self.master_fd) };
-        }
-        if self.slave_fd >= 0 {
-            unsafe { libc::close(self.slave_fd) };
-        }
+        self.close_master_fd();
+        close_fd(&mut self.slave_fd);
     }
 }
 
@@ -357,6 +370,58 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn test_drop_does_not_close_reused_master_descriptor() {
+        const CHILD_TEST: &str = "SHAI_PTY_FD_REUSE_CHILD_TEST";
+        if std::env::var_os(CHILD_TEST).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shell::pty::tests::test_drop_does_not_close_reused_master_descriptor",
+                    "--nocapture",
+                ])
+                .env(CHILD_TEST, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "descriptor reuse child test failed");
+            return;
+        }
+
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+        use std::os::unix::net::UnixStream;
+
+        let (master, _master_peer) = UnixStream::pair().unwrap();
+        let master_fd = master.into_raw_fd();
+        let mut manager = ShaiPtyManager {
+            master_fd,
+            slave_fd: -1,
+            session_id: "test-session".to_string(),
+            temp_rc_file: None,
+        };
+
+        manager.close_master_fd();
+        assert_eq!(manager.master_fd, -1);
+
+        // Force the OS to reuse the closed number before the manager is dropped.
+        let (replacement, mut peer) = UnixStream::pair().unwrap();
+        let replacement_fd = replacement.into_raw_fd();
+        if replacement_fd != master_fd {
+            assert_eq!(unsafe { libc::dup2(replacement_fd, master_fd) }, master_fd);
+            unsafe { libc::close(replacement_fd) };
+        }
+        assert_ne!(unsafe { libc::fcntl(master_fd, libc::F_GETFD) }, -1);
+
+        drop(manager);
+
+        // The replacement remains usable, so Drop did not close a stale fd number.
+        assert_ne!(unsafe { libc::fcntl(master_fd, libc::F_GETFD) }, -1);
+        let mut replacement = unsafe { UnixStream::from_raw_fd(master_fd) };
+        replacement.write_all(b"still open").unwrap();
+        let mut bytes = [0; 10];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"still open");
+    }
 
     #[test]
     fn test_pty_manager_creation() {
