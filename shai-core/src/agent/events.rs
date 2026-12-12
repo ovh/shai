@@ -118,6 +118,9 @@ pub enum AgentEvent {
     },
     /// An advisor review failed; `disabled` when the advisor gave up for good
     AdvisorFailed { error: String, disabled: bool },
+    /// Something about subagents the user should know, such as a project
+    /// agent being loaded (see `tools::task`)
+    SubagentsNotice { notice: String },
 }
 
 /// Types of user input that an agent can request
@@ -317,6 +320,10 @@ impl std::fmt::Debug for AgentEvent {
                 .debug_struct("AdvisorFailed")
                 .field("error", error)
                 .field("disabled", disabled)
+                .finish(),
+            AgentEvent::SubagentsNotice { notice } => f
+                .debug_struct("SubagentsNotice")
+                .field("notice", notice)
                 .finish(),
         }
     }

@@ -18,6 +18,7 @@ pub enum ToolName {
     Skills,
     MemoryRemove,
     MemoryWrite,
+    Task,
 }
 
 impl ToolName {
@@ -43,6 +44,7 @@ impl ToolName {
             ToolName::Skills => "skills",
             ToolName::MemoryRemove => "memory_remove",
             ToolName::MemoryWrite => "memory_write",
+            ToolName::Task => "task",
         }
     }
 
@@ -60,6 +62,7 @@ impl ToolName {
             "skills" => Some(ToolName::Skills),
             "memory_remove" => Some(ToolName::MemoryRemove),
             "memory_write" => Some(ToolName::MemoryWrite),
+            "task" => Some(ToolName::Task),
             _ => None,
         }
     }

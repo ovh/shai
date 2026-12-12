@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod memory;
 pub mod prompts;
 pub mod skills;
+pub mod task;
 pub mod todo;
 pub mod types;
 
@@ -36,6 +37,7 @@ pub use mcp::{
 };
 pub use memory::{MemoryRemoveTool, MemoryWriteTool};
 pub use skills::SkillTool;
+pub use task::TaskTool;
 pub use todo::{
     TodoItem, TodoItemInput, TodoReadTool, TodoStatus, TodoStorage, TodoWriteParams, TodoWriteTool,
 };
@@ -55,6 +57,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "skills",
     "memory_write",
     "memory_remove",
+    "task",
 ];
 
 /// Factory function to create a built-in tool by name.
@@ -81,6 +84,7 @@ pub fn create_tool(
         "skills" => Some(Box::new(SkillTool::new())),
         "memory_write" => Some(Box::new(MemoryWriteTool::new())),
         "memory_remove" => Some(Box::new(MemoryRemoveTool::new())),
+        "task" => Some(Box::new(TaskTool::new())),
         _ => None,
     }
 }

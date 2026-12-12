@@ -35,6 +35,9 @@ pub struct AgentBuilder {
     pub working_dir: Option<String>,
     pub todo_storage: Option<Arc<TodoStorage>>,
     pub mcp_status: Vec<McpServerStatus>,
+    /// Tools already in use by another agent, added as they are (a
+    /// subagent shares its parent's built-in tools).
+    pub shared_tools: Vec<Arc<dyn AnyTool>>,
     redaction_secrets: Vec<(String, String)>,
 }
 
@@ -98,6 +101,7 @@ impl AgentBuilder {
             working_dir: None,
             todo_storage: None,
             mcp_status: Vec::new(),
+            shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
         }
     }
@@ -121,6 +125,7 @@ impl AgentBuilder {
             working_dir: parent.working_dir.clone(),
             todo_storage: Some(parent.todo_storage.clone()),
             mcp_status: Vec::new(),
+            shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
         }
     }
@@ -181,6 +186,16 @@ impl AgentBuilder {
         self
     }
 
+    /// Add tool instances that are already shared with another agent.
+    ///
+    /// A `TaskTool` is bound to the one agent that runs it, so it cannot be
+    /// shared: one passed here is ignored with a warning when the agent is
+    /// built.
+    pub fn shared_tools(mut self, tools: Vec<Arc<dyn AnyTool>>) -> Self {
+        self.shared_tools = tools;
+        self
+    }
+
     pub fn permissions(mut self, permissions: ClaimManager) -> Self {
         self.permissions = permissions;
         self
@@ -235,6 +250,24 @@ impl AgentBuilder {
             self.working_dir,
             todo_storage,
         );
+        // A TaskTool holds a link to the agent that runs it; sharing one
+        // would let a later agent rebind it under the first one.
+        agent
+            .tool_ctx
+            .available_tools
+            .extend(self.shared_tools.into_iter().filter(|t| {
+                let task = t
+                    .as_any()
+                    .downcast_ref::<crate::tools::TaskTool>()
+                    .is_some();
+                if task {
+                    tracing::warn!(
+                        target: "agent::subagent",
+                        "a TaskTool cannot be shared between agents; ignored"
+                    );
+                }
+                !task
+            }));
         agent.redaction_secrets = self.redaction_secrets;
         agent
     }

@@ -160,6 +160,8 @@ shai list agent      # List available agents
 
 Agent configs live in `~/.config/shai/agents/`. See [Agent Configuration](./docs/configurations/agents.md) for the full schema.
 
+The main agent can also hand a self-contained task to a subagent, a persona defined in a Markdown file. See [Subagents](./docs/configurations/subagents.md).
+
 ### Skills
 
 Skills are composable, on-demand procedural instructions that extend shai's capabilities:

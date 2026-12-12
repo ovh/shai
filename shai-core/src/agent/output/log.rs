@@ -95,6 +95,9 @@ impl FileEventLogger {
             AgentEvent::AdvisorFailed { error, disabled } => {
                 format!("AdvisorFailed: {} (disabled={})", error, disabled)
             }
+            AgentEvent::SubagentsNotice { notice } => {
+                format!("SubagentsNotice: {}", notice)
+            }
         };
 
         let log_line = format!(

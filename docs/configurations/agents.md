@@ -133,3 +133,5 @@ shai -a myagent --yes -p "your prompt here"   # allow writes, bash and network t
 ```
 
 Or switch agents from within the TUI using the `/agent` slash command (keeps conversation context).
+
+For subagents (personas the main agent starts with the `task` tool, defined in Markdown files), see [Subagents](subagents.md).

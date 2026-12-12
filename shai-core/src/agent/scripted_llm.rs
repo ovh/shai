@@ -36,6 +36,8 @@ pub(crate) struct Served {
     pub messages: Vec<ChatMessage>,
     /// Names of the tools offered with the request.
     pub tools: Vec<String>,
+    /// Reasoning effort asked for, if any.
+    pub reasoning_effort: Option<openai_dive::v1::resources::shared::ReasoningEffort>,
 }
 
 /// What a scripted client answers a request with.
@@ -47,6 +49,10 @@ pub(crate) enum Reply {
     Fail(&'static str),
     /// No answer at all: the request stays pending until it is dropped.
     Hold,
+    /// Like [`Reply::Hold`], and sets the flag when the request is dropped.
+    HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
+    /// The message, once the test signals the [`tokio::sync::Notify`].
+    After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
 }
 
 impl From<ChatMessage> for Reply {
@@ -130,6 +136,7 @@ impl LlmProvider for ScriptedProvider {
             state.served.push(Served {
                 client: self.name,
                 model: request.model.clone(),
+                reasoning_effort: request.reasoning_effort.clone(),
                 messages: request.messages.clone(),
                 tools: request
                     .tools
@@ -148,6 +155,14 @@ impl LlmProvider for ScriptedProvider {
                 return Err(Box::new(APIError::InvalidRequestError(reason.to_string())));
             }
             Some(Reply::Hold) => std::future::pending().await,
+            Some(Reply::HoldUntilDropped(dropped)) => {
+                let _signal = DropSignal(dropped);
+                std::future::pending().await
+            }
+            Some(Reply::After(go, message)) => {
+                go.notified().await;
+                *message
+            }
             None => text("(script exhausted)"),
         };
         Ok(ChatCompletionResponse {
@@ -189,6 +204,15 @@ impl LlmProvider for ScriptedProvider {
             display_name: "Scripted (tests)",
             env_vars: Vec::new(),
         }
+    }
+}
+
+/// Sets its flag when dropped.
+struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 

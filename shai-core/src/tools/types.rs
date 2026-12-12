@@ -57,6 +57,9 @@ impl fmt::Display for ToolResult {
     }
 }
 
+/// Start of the message of a call refused in a non-interactive session.
+pub(crate) const HEADLESS_DENIAL_PREFIX: &str = "permission denied (headless";
+
 impl ToolResult {
     /// Create a successful result with output
     pub fn success(output: String) -> Self {
@@ -123,6 +126,12 @@ impl ToolResult {
     /// Check if the tool was denied
     pub fn is_denied(&self) -> bool {
         matches!(self, Self::Denied)
+    }
+
+    /// Check if the call was refused because the session is non-interactive
+    /// (headless CLI, HTTP server) and the tool needs approval.
+    pub fn is_headless_denial(&self) -> bool {
+        matches!(self, Self::Error { error, .. } if error.starts_with(HEADLESS_DENIAL_PREFIX))
     }
 }
 

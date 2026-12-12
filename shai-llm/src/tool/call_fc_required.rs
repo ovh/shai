@@ -68,13 +68,16 @@ impl ToolCallFunctionCallingRequired for LlmClient {
         request: ChatCompletionParameters,
         tools: &ToolBox,
     ) -> Result<ChatCompletionResponse, LlmError> {
-        let request = ChatCompletionParametersBuilder::default()
+        // Keep the reasoning effort the caller asked for, if any.
+        let reasoning_effort = request.reasoning_effort.clone();
+        let mut request = ChatCompletionParametersBuilder::default()
             .model(&request.model)
             .messages(request.messages.clone())
             .with_function_calling_required(tools)
             .temperature(0.3f32)
             .build()
             .map_err(|e| LlmError::from(e.to_string()))?;
+        request.reasoning_effort = reasoning_effort;
 
         let mut response = self
             .chat(request.clone())

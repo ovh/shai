@@ -29,6 +29,7 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
         } else {
             format!("advisor: review failed ({})", error)
         }),
+        AgentEvent::SubagentsNotice { notice } => Some(notice.clone()),
         _ => None,
     }
 }
