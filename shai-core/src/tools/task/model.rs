@@ -144,8 +144,17 @@ pub fn choose_model(
                     break;
                 }
                 Err(reason) => {
-                    tracing::debug!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), selector = %super::catalog::notice_safe(selector), "pinned model not usable: {reason}");
-                    failures.push(format!("{selector}: {reason}"));
+                    tracing::debug!(
+                        target: "agent::subagent",
+                        agent = %super::catalog::notice_safe(&def.name),
+                        selector = %super::catalog::notice_safe(selector),
+                        reason = %super::catalog::notice_safe_bounded(&reason, 3 * 80),
+                        "pinned model not usable"
+                    );
+                    failures.push(format!(
+                        "{}: {reason}",
+                        super::catalog::notice_safe(selector)
+                    ));
                 }
             }
         }

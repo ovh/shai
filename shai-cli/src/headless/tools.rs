@@ -19,6 +19,8 @@ pub enum ToolName {
     MemoryRemove,
     MemoryWrite,
     Task,
+    TaskWait,
+    TaskCancel,
 }
 
 impl ToolName {
@@ -45,6 +47,8 @@ impl ToolName {
             ToolName::MemoryRemove => "memory_remove",
             ToolName::MemoryWrite => "memory_write",
             ToolName::Task => "task",
+            ToolName::TaskWait => "task_wait",
+            ToolName::TaskCancel => "task_cancel",
         }
     }
 
@@ -63,6 +67,8 @@ impl ToolName {
             "memory_remove" => Some(ToolName::MemoryRemove),
             "memory_write" => Some(ToolName::MemoryWrite),
             "task" => Some(ToolName::Task),
+            "task_wait" => Some(ToolName::TaskWait),
+            "task_cancel" => Some(ToolName::TaskCancel),
             _ => None,
         }
     }
@@ -92,13 +98,22 @@ impl ToolConfig {
         Self::default()
     }
 
-    pub fn remove_tools(mut self, tools_to_remove: Vec<ToolName>) -> Self {
+    /// Removing `task` removes `task_wait` and `task_cancel` with it.
+    pub fn remove_tools(mut self, mut tools_to_remove: Vec<ToolName>) -> Self {
+        if tools_to_remove.contains(&ToolName::Task) {
+            tools_to_remove.extend([ToolName::TaskWait, ToolName::TaskCancel]);
+        }
         self.tools.retain(|tool| !tools_to_remove.contains(tool));
         self
     }
 
-    /// Keep only the given tools (in the default order).
-    pub fn only_tools(mut self, tools_to_keep: Vec<ToolName>) -> Self {
+    /// Keep only the given tools (in the default order). Keeping `task`
+    /// keeps `task_wait` and `task_cancel` too, which background subagents
+    /// need.
+    pub fn only_tools(mut self, mut tools_to_keep: Vec<ToolName>) -> Self {
+        if tools_to_keep.contains(&ToolName::Task) {
+            tools_to_keep.extend([ToolName::TaskWait, ToolName::TaskCancel]);
+        }
         self.tools.retain(|tool| tools_to_keep.contains(tool));
         self
     }
@@ -229,6 +244,20 @@ impl std::fmt::Display for ToolSelector {
     }
 }
 
+/// `task` brings `task_wait` and `task_cancel` along, in `--tools` and in
+/// `--remove`: a background subagent can only be collected with them.
+fn with_task_companions(mut selectors: Vec<ToolSelector>) -> Vec<ToolSelector> {
+    if selectors.contains(&ToolSelector::Builtin(ToolName::Task)) {
+        for companion in [ToolName::TaskWait, ToolName::TaskCancel] {
+            let companion = ToolSelector::Builtin(companion);
+            if !selectors.contains(&companion) {
+                selectors.push(companion);
+            }
+        }
+    }
+    selectors
+}
+
 /// Concrete type of each built-in tool.
 fn builtin_type_ids(names: &[ToolName]) -> Vec<(ToolName, TypeId)> {
     names
@@ -263,11 +292,14 @@ pub fn restrict_toolbox(
     tools: Option<&str>,
     remove: Option<&str>,
 ) -> Result<RestrictedToolbox, String> {
-    let keep = tools.map(parse_tool_selectors).transpose()?;
-    let drop = remove
-        .map(parse_tool_selectors)
-        .transpose()?
-        .unwrap_or_default();
+    // Only what was asked for is reported missing, not the companions.
+    let asked = tools.map(parse_tool_selectors).transpose()?;
+    let drop = with_task_companions(
+        remove
+            .map(parse_tool_selectors)
+            .transpose()?
+            .unwrap_or_default(),
+    );
     let builtin_types = builtin_type_ids(&ToolName::all());
 
     let matches_any = |selectors: &[ToolSelector], tool: &dyn AnyTool| {
@@ -276,7 +308,7 @@ pub fn restrict_toolbox(
             .any(|selector| selector.matches(tool, &builtin_types))
     };
 
-    let missing = keep
+    let missing = asked
         .iter()
         .flatten()
         .filter(|selector| {
@@ -286,6 +318,7 @@ pub fn restrict_toolbox(
         })
         .cloned()
         .collect();
+    let keep = asked.map(with_task_companions);
 
     let toolbox = toolbox
         .into_iter()
@@ -335,6 +368,35 @@ mod tests {
     fn tools_and_remove_args_combine() {
         let config = ToolConfig::from_args(Some("read,find,bash"), Some("bash")).unwrap();
         assert_eq!(config.tools, vec![ToolName::Find, ToolName::Read]);
+    }
+
+    #[test]
+    fn task_brings_task_wait_and_task_cancel_along() {
+        let config = ToolConfig::from_args(Some("read,task"), None).unwrap();
+        assert_eq!(
+            names(&config.build_toolbox()),
+            vec!["read", "task", "task_wait", "task_cancel"]
+        );
+        let config = ToolConfig::from_args(None, Some("task")).unwrap();
+        for gone in [ToolName::Task, ToolName::TaskWait, ToolName::TaskCancel] {
+            assert!(!config.tools.contains(&gone), "{gone}");
+        }
+        // Each can still be removed on its own.
+        let config = ToolConfig::from_args(Some("task"), Some("task_cancel")).unwrap();
+        assert_eq!(config.tools, vec![ToolName::Task, ToolName::TaskWait]);
+
+        let agent_tools = toolbox_of(&[
+            ToolName::Read,
+            ToolName::Task,
+            ToolName::TaskWait,
+            ToolName::TaskCancel,
+        ]);
+        let (toolbox, missing) = restrict_toolbox(agent_tools, Some("task"), None).unwrap();
+        assert_eq!(names(&toolbox), vec!["task", "task_wait", "task_cancel"]);
+        assert!(missing.is_empty());
+        let agent_tools = toolbox_of(&[ToolName::Read, ToolName::Task, ToolName::TaskWait]);
+        let (toolbox, _) = restrict_toolbox(agent_tools, None, Some("task")).unwrap();
+        assert_eq!(names(&toolbox), vec!["read"]);
     }
 
     #[test]

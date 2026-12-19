@@ -87,6 +87,10 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `builtin` | string[] | List of built-in tools to enable |
 | `builtin_excluded` | string[] | List of built-in tools to exclude |
 | `mcp` | object&lt;string, object&gt; | MCP server tool configurations |
+| `bash` | object | Bash tool limits (`default_timeout_secs`, `max_timeout_secs`) |
+| `task` | object | Subagent limits: `max_running`, the number of subagents (blocking and background) that may run at once, 1 to 16, default 4. Over that a `task` call is refused. See [Subagents](subagents.md#how-many-run-at-once). |
+
+`task` in `builtin` also adds `task_wait` and `task_cancel`, which collect and stop [background subagents](subagents.md#background-subagents); `task` in `builtin_excluded` excludes all three.
 
 ### AgentVerification
 

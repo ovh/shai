@@ -37,7 +37,7 @@ pub use mcp::{
 };
 pub use memory::{MemoryRemoveTool, MemoryWriteTool};
 pub use skills::SkillTool;
-pub use task::TaskTool;
+pub use task::{TaskCancelTool, TaskTool, TaskWaitTool};
 pub use todo::{
     TodoItem, TodoItemInput, TodoReadTool, TodoStatus, TodoStorage, TodoWriteParams, TodoWriteTool,
 };
@@ -58,6 +58,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_write",
     "memory_remove",
     "task",
+    "task_wait",
+    "task_cancel",
 ];
 
 /// Factory function to create a built-in tool by name.
@@ -85,6 +87,8 @@ pub fn create_tool(
         "memory_write" => Some(Box::new(MemoryWriteTool::new())),
         "memory_remove" => Some(Box::new(MemoryRemoveTool::new())),
         "task" => Some(Box::new(TaskTool::new())),
+        "task_wait" => Some(Box::new(TaskWaitTool::new())),
+        "task_cancel" => Some(Box::new(TaskCancelTool::new())),
         _ => None,
     }
 }

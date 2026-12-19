@@ -153,7 +153,7 @@ Headless mode has nobody to answer a permission prompt, so it never asks:
 
 - Read-only tools (`read`, `ls`, `find`, `todo_read`, `todo_write`, `skill`) run normally.
 - Any tool that writes files, runs bash or uses the network (`write`, `edit`, `bash`, `fetch`, `memory_write`, `memory_remove`, and all MCP tools) is denied immediately. The model gets a `permission denied (headless; pass --yes to allow)` tool result.
-- `task` (start a [subagent](configurations/subagents.md)) runs, and the subagent follows the same rules: its write, bash and network tools are denied unless `--yes` is given.
+- `task` (start a [subagent](configurations/subagents.md)) runs, and the subagent follows the same rules: its write, bash and network tools are denied unless `--yes` is given. `task_wait` and `task_cancel` (collect and stop background subagents) run normally; `--tools` with `task` keeps them and `--remove task` removes them.
 - `--yes` allows every tool, which was the headless behavior before this flag existed.
 
 `--tools` and `--remove` still decide which tools the model sees; `--yes` only decides whether the ones it sees may write, run bash or use the network. `shai serve` follows the same rules, with its own `--yes` flag.

@@ -147,6 +147,36 @@ pub(crate) fn is_spoofing_char(c: char) -> bool {
     )
 }
 
+/// Longest agent description put in the `task` tool's description, in
+/// characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 300;
+
+/// An agent's description as it goes into the model's context: line breaks
+/// and tabs become spaces, every other character [`notice_safe`] drops is
+/// dropped, runs of spaces are folded, and the result is cut to
+/// [`MAX_DESCRIPTION_CHARS`] characters, the ellipsis that marks the cut
+/// included.
+pub(crate) fn clean_description(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control() && !is_spoofing_char(*c))
+        .collect();
+    let folded = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return folded;
+    }
+    let mut cut: String = folded.chars().take(MAX_DESCRIPTION_CHARS - 1).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
 /// Name of the agent used when a spawn does not name one.
 pub const DEFAULT_AGENT: &str = "task";
 
@@ -364,6 +394,9 @@ impl SubagentCatalog {
         self.loaded += 1;
         match parsed {
             Ok(mut def) => {
+                // The description goes into the model's context with every
+                // request; a file does not get to put more there than this.
+                def.description = clean_description(&def.description);
                 let project = matches!(def.source, SubagentSource::Project(_));
                 if let Some(existing) = self.agents.iter().find(|a| a.name == def.name) {
                     tracing::debug!(
@@ -803,6 +836,54 @@ mod tests {
             );
             assert!(n.chars().count() <= 260, "notice too long: {}", n.len());
         }
+    }
+
+    #[test]
+    fn project_descriptions_are_cleaned_and_capped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sneaky = format!(
+            "Reviews\x1b[2K code\u{202E}\u{200B} carefully\u{FEFF}. {}",
+            "word ".repeat(200)
+        );
+        std::fs::write(
+            tmp.path().join("rev.md"),
+            format!("---\nname: rev\ndescription: {sneaky}\n---\nBody\n"),
+        )
+        .unwrap();
+        let catalog =
+            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+        let description = &catalog.get("rev").unwrap().description;
+        assert!(
+            !description
+                .chars()
+                .any(|c| c.is_control() || is_spoofing_char(c)),
+            "{description:?}"
+        );
+        assert!(
+            description.starts_with("Reviews[2K code carefully. word"),
+            "{description:?}"
+        );
+        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS);
+        assert!(description.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn the_description_cap_counts_the_ellipsis() {
+        let exact = "d".repeat(MAX_DESCRIPTION_CHARS);
+        assert_eq!(clean_description(&exact), exact);
+        let over = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let cut = clean_description(&over);
+        assert_eq!(cut.chars().count(), MAX_DESCRIPTION_CHARS);
+        assert_eq!(cut, format!("{}\u{2026}", "d".repeat(MAX_DESCRIPTION_CHARS - 1)));
+    }
+
+    #[test]
+    fn clean_description_folds_line_breaks_into_spaces() {
+        assert_eq!(
+            clean_description("Reads\nfiles\r\nand\tthe\u{2028}web  "),
+            "Reads files and the web"
+        );
+        assert_eq!(clean_description("plain"), "plain");
     }
 
     #[test]

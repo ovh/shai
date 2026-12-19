@@ -53,17 +53,26 @@ impl AgentCore {
 
     /// cancel all pending tasks
     async fn cancel_task(&mut self) -> Result<(), AgentError> {
-        let InternalAgentState::Processing {
-            cancellation_token, ..
-        } = &self.state
-        else {
+        // The turn's token first: from then on a `task` call of this turn
+        // can no longer register a background subagent, so the sweep below
+        // misses none, even one launched while it is announcing.
+        let token = match &self.state {
+            InternalAgentState::Processing {
+                cancellation_token, ..
+            } => Some(cancellation_token.clone()),
+            _ => None,
+        };
+        if let Some(token) = &token {
+            token.cancel();
+        }
+        // Stopping the task stops the subagents it left running too.
+        self.stop_background_subagents("the task was stopped").await;
+        if token.is_none() {
             return Err(AgentError::InvalidState(format!(
                 "state Processing expected but current state is : {:?}",
                 self.state.to_public()
             )));
-        };
-
-        cancellation_token.cancel();
+        }
         Ok(())
     }
 }
