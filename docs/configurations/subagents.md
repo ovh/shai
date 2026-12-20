@@ -115,9 +115,12 @@ At most 4 subagents run at the same time in one session, counting blocking and b
 ## Model
 
 1. The `model` in the agent's file (user files and bundled agents only; ignored in project files), each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
-2. Otherwise, the main agent's current model.
+2. Otherwise, when the `subagent-router` model role is configured and the agent is not a project agent, the model it suggests. Project agents are not routed: they run on the main agent's model. It is asked once per call, with the agent's name and description, the start of the task (500 characters, on one line) and the names of your other configured roles, and must answer with exactly one of those names. Shai adds nothing else of its own: no key, URL, environment value or provider setting, and no tools. The start of the task is sent as the main agent wrote it, to the provider of the router role. Any other answer, an error, or no answer within 10 seconds means no suggestion. Stopping the call while it is asked stops the call. When the role is not configured, nothing is asked.
+3. Otherwise, the main agent's current model.
 
-The requested and resolved model are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> - <provider>/<model>` line of the TUI and headless output.
+A value in `model` or a role can be a virtual model of OVHcloud AI Endpoints, such as `ovhcloud/code_chat@latest` or `ovhcloud/qwen@biggest?context_size>100000` (no spaces); it is sent as written, and OVHcloud picks the model (see [roles](auth.md#roles)). Give the router role such a model too if you like: it only needs to answer with a role name.
+
+The source (`pinned`, `router` or `parent model`) is shown with the model at the top of the report. The requested and resolved model, and the router's suggestion, are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> - <provider>/<model>` line of the TUI and headless output.
 
 A pinned model is resolved from the `providers` entries the same way a model role is, so the entry it names must hold its own credentials: a missing key is not taken from the shell environment. See [model roles](auth.md) for the exact rule.
 

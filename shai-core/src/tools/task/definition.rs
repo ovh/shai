@@ -641,6 +641,37 @@ mod tests {
     }
 
     #[test]
+    fn ovhcloud_dynamic_models_can_be_pinned() {
+        let user = || SubagentSource::User(std::path::PathBuf::from("/u/a.md"));
+        for (written, want) in [
+            (
+                "model: ovhcloud/code_chat@latest",
+                vec!["ovhcloud/code_chat@latest"],
+            ),
+            (
+                "model: \"ovhcloud/qwen@biggest?context_size>100000\"",
+                vec!["ovhcloud/qwen@biggest?context_size>100000"],
+            ),
+            (
+                "model: ovhcloud/qwen@biggest?context_size>100000",
+                vec!["ovhcloud/qwen@biggest?context_size>100000"],
+            ),
+            (
+                "model: [\"@fast\", \"ovhcloud/code_chat@latest\"]",
+                vec!["fast", "ovhcloud/code_chat@latest"],
+            ),
+        ] {
+            let def = parse_definition(
+                &format!("---\nname: a\ndescription: d\n{written}\n---\nBody"),
+                user(),
+                TOOLS,
+            )
+            .expect(written);
+            assert_eq!(def.model, want, "{written}");
+        }
+    }
+
+    #[test]
     fn an_unusable_model_in_a_project_file_does_not_reject_it() {
         let project = SubagentSource::Project(std::path::PathBuf::from("/p/a.md"));
         let def = parse_definition(

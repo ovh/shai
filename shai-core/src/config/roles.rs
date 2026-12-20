@@ -898,6 +898,53 @@ mod tests {
     }
 
     #[test]
+    fn ovhcloud_dynamic_model_selectors_are_plain_model_names() {
+        // AI Endpoints virtual models: `@latest`, `@biggest?...`. They are
+        // sent as the model name unchanged; nothing here interprets them.
+        for model in [
+            "code_chat@latest",
+            "qwen@biggest?context_size>100000",
+            "llama@biggest?input_cost<0.5",
+        ] {
+            let reference = format!("ovhcloud/{model}");
+            let parsed = ModelRef::parse(&reference).unwrap();
+            assert_eq!((parsed.provider, parsed.model), ("ovhcloud", model));
+        }
+        // Still visible ASCII only, whatever the selector says.
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest?context_size > 1").is_err());
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest\u{200b}").is_err());
+    }
+
+    #[test]
+    fn a_role_can_name_an_ovhcloud_dynamic_model() {
+        let cfg = config(
+            vec![provider(
+                "ovhcloud",
+                "Qwen3-32B",
+                &[("OVH_API_KEY", "ovh-key")],
+            )],
+            &[
+                ("latest", "ovhcloud/code_chat@latest"),
+                ("big", "ovhcloud/qwen@biggest?context_size>100000"),
+            ],
+        );
+        let latest = cfg.resolve_role("latest").unwrap().unwrap();
+        assert_eq!(latest.label(), "ovhcloud/code_chat@latest");
+        let bound = latest.bind().expect("client");
+        assert_eq!(bound.model(), "code_chat@latest");
+        let big = cfg.resolve_model_target("big").unwrap();
+        assert_eq!(
+            big.bind().unwrap().model(),
+            "qwen@biggest?context_size>100000"
+        );
+        // Directly, too.
+        assert_eq!(
+            label(cfg.resolve_model_ref("ovhcloud/code_chat@latest")),
+            "ovhcloud/code_chat@latest"
+        );
+    }
+
+    #[test]
     fn model_ref_rejects_malformed_references() {
         let long_model = format!("openai/{}", "m".repeat(MAX_MODEL_LEN + 1));
         let long_provider = format!("{}/gpt-4o", "p".repeat(MAX_PROVIDER_LEN + 1));

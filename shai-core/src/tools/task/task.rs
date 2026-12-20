@@ -28,7 +28,7 @@
 use super::background::{EndStatus, Ended, Subagents, TaskInfo};
 use super::catalog::{notice_safe, notice_safe_bounded, SubagentCatalog, DEFAULT_AGENT};
 use super::definition::SubagentDefinition;
-use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
+use super::model::{choose_model, route_model, ChosenModel, ConfigModels, Routed, SubagentModels};
 use super::wait::{TaskCancelTool, TaskWaitTool};
 use crate::agent::agent::ToolCache;
 use crate::agent::{
@@ -731,10 +731,25 @@ impl TaskTool {
         // starts running after the call has returned (in the background).
         let claims = link.claims.read().await.clone();
 
-        let parent_model = link.brain.read().await.current_model();
-        let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
-            Ok(chosen) => chosen,
-            Err(error) => return (note, Outcome::Error(error), None),
+        let cancel = cancel_token.unwrap_or_default();
+        // An agent that pins no model may get one from the router.
+        let routed = route_model(def, &params.task, self.models.as_ref(), &cancel).await;
+        let chosen = match routed {
+            Routed::Model(chosen) => chosen,
+            Routed::Cancelled => {
+                return (
+                    note,
+                    Outcome::Error(format!("subagent '{}' was cancelled", def.name)),
+                    None,
+                )
+            }
+            Routed::NoSuggestion => {
+                let parent_model = link.brain.read().await.current_model();
+                match choose_model(def, self.models.as_ref(), parent_model) {
+                    Ok(chosen) => chosen,
+                    Err(error) => return (note, Outcome::Error(error), None),
+                }
+            }
         };
         // Say which model it ran on, failed or not.
         let error_metadata = Some(HashMap::from([
@@ -747,7 +762,6 @@ impl TaskTool {
             Err(full) => return (note, Outcome::Error(full.to_string()), error_metadata),
         };
 
-        let cancel = cancel_token.unwrap_or_default();
         if params.background {
             // The launch result must carry the task id, or the task could
             // never be collected, and its report needs room to be kept:
