@@ -276,6 +276,29 @@ impl ToolBudget {
     }
 }
 
+/// Handle to an event handler task started by
+/// [`AgentCore::spawn_event_handler`].
+pub struct EventHandlerTask {
+    drain: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl EventHandlerTask {
+    /// Deliver every event already sent to the handler, then stop its task.
+    ///
+    /// Returns once the handler has handled all of them, so the caller can
+    /// exit without losing events sent just before the run ended. It does
+    /// not wait for the event channel to close, so sender clones still held
+    /// by the agent or its tools cannot make it hang.
+    pub async fn drain(mut self) {
+        if let Some(drain) = self.drain.take() {
+            let _ = drain.send(());
+        }
+        // A handler task that panicked has nothing left to deliver.
+        let _ = self.handle.await;
+    }
+}
+
 /// Bundles shared state passed to tool coroutines.
 /// All fields are behind Arc/Vec so the struct is cheaply cloneable for sub-agents.
 #[derive(Clone)]
@@ -504,25 +527,89 @@ impl AgentCore {
         self
     }
 
-    /// Register an event handler that implements AgentEventHandler
-    pub fn with_event_handler<H>(mut self, handler: H) -> Self
+    /// Register an event handler that implements AgentEventHandler, and get
+    /// a handle that can wait for the handler to deliver every event sent
+    /// so far (see [`EventHandlerTask::drain`]).
+    ///
+    /// The handler runs in its own task, so events sent just before
+    /// [`Agent::run`] returns may still be queued when it does. A caller
+    /// that exits right after the run, such as headless mode, drains the
+    /// handle first so that none of them is lost.
+    pub fn spawn_event_handler<H>(mut self, handler: H) -> (Self, EventHandlerTask)
     where
         H: AgentEventHandler + 'static,
     {
         self.assert_socket_created();
         let mut rx = self.tool_ctx.public_event_tx.as_ref().unwrap().subscribe();
-        _ = tokio::spawn(async move {
+        let (drain_tx, mut drain_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            // Set once the drain request was answered, or once the handle was
+            // dropped without asking: a finished oneshot must not be polled again.
+            let mut drain_pending = true;
             loop {
-                match rx.recv().await {
-                    Ok(event) => handler.handle_event(event).await,
-                    // A handler that fell behind has missed events. That is
-                    // no reason to deliver none of the later ones.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                tokio::select! {
+                    // A drain request wins over new events, so a sender that
+                    // keeps going cannot hold the drain back.
+                    biased;
+                    drained = &mut drain_rx, if drain_pending => {
+                        drain_pending = false;
+                        if drained.is_err() {
+                            // The handle was dropped without a drain request
+                            // (`with_event_handler`): keep delivering as before.
+                            continue;
+                        }
+                        // The run is over. Deliver what is already queued, then
+                        // stop. The channel itself is not waited on: the agent and
+                        // its tools keep sender clones, so it does not close when
+                        // the run ends.
+                        // Only the events queued when the request arrived are
+                        // delivered. Events sent after that are not waited
+                        // for, so a sender that keeps going cannot keep this
+                        // loop from ending.
+                        let mut queued = rx.len();
+                        while queued > 0 {
+                            match rx.try_recv() {
+                                Ok(event) => {
+                                    queued -= 1;
+                                    handler.handle_event(event).await;
+                                }
+                                // The missed events were part of the backlog.
+                                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                    queued = queued.saturating_sub(missed as usize);
+                                }
+                                Err(broadcast::error::TryRecvError::Empty)
+                                | Err(broadcast::error::TryRecvError::Closed) => break,
+                            }
+                        }
+                        break;
+                    }
+                    event = rx.recv() => {
+                        match event {
+                            Ok(event) => handler.handle_event(event).await,
+                            // A handler that fell behind has missed events. That is
+                            // no reason to deliver none of the later ones.
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         });
-        self
+        (
+            self,
+            EventHandlerTask {
+                drain: Some(drain_tx),
+                handle,
+            },
+        )
+    }
+
+    /// Register an event handler that implements AgentEventHandler
+    pub fn with_event_handler<H>(self, handler: H) -> Self
+    where
+        H: AgentEventHandler + 'static,
+    {
+        self.spawn_event_handler(handler).0
     }
 
     /// Handle WaitTurn command by spawning a task that waits for Paused state

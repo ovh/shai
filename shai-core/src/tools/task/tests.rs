@@ -615,7 +615,10 @@ fn truncation_respects_a_byte_limit_on_a_char_boundary() {
         task::truncate_report_within("\u{e9}\u{e9}\u{e9}", 10, 5),
         "\u{e9}\u{e9}\n\n[report truncated: 2 of 3 characters shown]"
     );
-    assert_eq!(task::truncate_report_within("\u{e9}\u{e9}\u{e9}", 10, 6), "\u{e9}\u{e9}\u{e9}");
+    assert_eq!(
+        task::truncate_report_within("\u{e9}\u{e9}\u{e9}", 10, 6),
+        "\u{e9}\u{e9}\u{e9}"
+    );
 }
 
 #[tokio::test]
@@ -644,7 +647,8 @@ async fn a_long_single_line_report_survives_the_parents_compaction() {
 #[test]
 fn truncation_counts_characters_not_bytes() {
     assert_eq!(task::truncate_report("h\u{e9}llo", 10), "h\u{e9}llo");
-    assert!(task::truncate_report("\u{e9}\u{e9}\u{e9}", 2).starts_with("\u{e9}\u{e9}\n\n[report truncated: 2 of 3"));
+    assert!(task::truncate_report("\u{e9}\u{e9}\u{e9}", 2)
+        .starts_with("\u{e9}\u{e9}\n\n[report truncated: 2 of 3"));
 }
 
 #[tokio::test]
@@ -3022,7 +3026,10 @@ async fn a_background_task_returns_an_id_and_task_wait_collects_its_report() {
     );
     // Collected once: a second wait does not know it any more.
     let again = parent.wait(serde_json::json!({"ids": "bg-1"})).await;
-    assert!(error(&again).contains("[task bg-1 \u{b7} unknown"), "{again:?}");
+    assert!(
+        error(&again).contains("[task bg-1 \u{b7} unknown"),
+        "{again:?}"
+    );
     assert_eq!(parent.task_tool().subagents().running(), 0);
 }
 
@@ -3784,7 +3791,10 @@ async fn a_task_wait_result_fits_the_limit_and_keeps_what_does_not_fit() {
     assert_eq!(all, want, "{meta:?}");
     assert_eq!(out.matches(&report).count(), finished.len(), "{out}");
     for id in &finished {
-        assert!(out.contains(&format!("[task {id} \u{b7} finished]\n")), "{out}");
+        assert!(
+            out.contains(&format!("[task {id} \u{b7} finished]\n")),
+            "{out}"
+        );
     }
     for id in &held {
         assert!(
@@ -3797,7 +3807,10 @@ async fn a_task_wait_result_fits_the_limit_and_keeps_what_does_not_fit() {
         let again = parent.wait(serde_json::json!({"ids": [id.clone()]})).await;
         let out = output(&again);
         assert!(out.len() <= 500, "{out}");
-        assert!(out.starts_with(&format!("[task {id} \u{b7} finished]")), "{out}");
+        assert!(
+            out.starts_with(&format!("[task {id} \u{b7} finished]")),
+            "{out}"
+        );
         assert!(out.ends_with(&report), "{out}");
     }
     assert!(parent.task_tool().subagents().pending().is_empty());

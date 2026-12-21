@@ -874,7 +874,10 @@ mod tests {
         let over = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
         let cut = clean_description(&over);
         assert_eq!(cut.chars().count(), MAX_DESCRIPTION_CHARS);
-        assert_eq!(cut, format!("{}\u{2026}", "d".repeat(MAX_DESCRIPTION_CHARS - 1)));
+        assert_eq!(
+            cut,
+            format!("{}\u{2026}", "d".repeat(MAX_DESCRIPTION_CHARS - 1))
+        );
     }
 
     #[test]
@@ -905,7 +908,10 @@ mod tests {
             "abcdefghi"
         );
         // Other non-ASCII text is kept.
-        assert_eq!(notice_safe("caf\u{e9} \u{fc} \u{65e5}\u{672c}"), "caf\u{e9} \u{fc} \u{65e5}\u{672c}");
+        assert_eq!(
+            notice_safe("caf\u{e9} \u{fc} \u{65e5}\u{672c}"),
+            "caf\u{e9} \u{fc} \u{65e5}\u{672c}"
+        );
     }
 
     #[test]
