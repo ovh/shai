@@ -84,6 +84,11 @@ const COMMANDS: &[CommandDef] = &[
         args: &[],
     },
     CommandDef {
+        name: "/effort",
+        description: "set reasoning effort: [auto | off | none | minimal | low | medium | high]",
+        args: &["level"],
+    },
+    CommandDef {
         name: "/agent",
         description: "switch agent",
         args: &[],
@@ -490,10 +495,206 @@ impl CommandRegistry {
                     app.status_bar.palette(),
                 ));
             }
+            "/effort" => {
+                if let Some(ref agent) = app.agent {
+                    match args.as_slice() {
+                        [] => match agent.controller.reasoning_effort().await {
+                            Ok(None) => {
+                                app.notify(
+                                    "Reasoning effort: auto (default)",
+                                    Duration::from_secs(3),
+                                );
+                            }
+                            Ok(Some(level)) => {
+                                app.notify(
+                                    &format!("Reasoning effort: {}", level.as_str()),
+                                    Duration::from_secs(3),
+                                );
+                            }
+                            Err(e) => {
+                                app.notify(
+                                    &format!("Failed to read reasoning effort: {}", e),
+                                    Duration::from_secs(3),
+                                );
+                            }
+                        },
+                        [level_str] => {
+                            match shai_core::tools::task::ThinkingLevel::parse(level_str) {
+                                Ok(effort) => {
+                                    match agent.controller.set_reasoning_effort(effort).await {
+                                        Ok(set) => {
+                                            app.session_effort = set;
+                                            let shown = match set {
+                                                None => "auto (default)".to_string(),
+                                                Some(level) => level.as_str().to_string(),
+                                            };
+                                            app.notify(
+                                                &format!("Reasoning effort set to {}", shown),
+                                                Duration::from_secs(2),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            app.notify(
+                                                &format!("Failed to set reasoning effort: {}", e),
+                                                Duration::from_secs(3),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    app.notify(
+                                        "Usage: /effort [auto|off|none|minimal|low|medium|high]",
+                                        Duration::from_secs(3),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            app.notify(
+                                "Usage: /effort [auto|off|none|minimal|low|medium|high]",
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                }
+            }
             _ => {
                 app.notify("command unknown", Duration::from_secs(1));
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::AppRunningAgent;
+    use shai_core::agent::{
+        Agent, AgentBuilder, AgentError, Brain, ThinkerContext, ThinkerDecision, ToolBudgetRef,
+    };
+    use shai_core::tools::task::ThinkingLevel;
+
+    struct PauseBrain;
+
+    #[async_trait::async_trait]
+    impl Brain for PauseBrain {
+        async fn next_step(
+            &mut self,
+            _: ThinkerContext,
+            _: ToolBudgetRef,
+        ) -> Result<ThinkerDecision, AgentError> {
+            Ok(ThinkerDecision::agent_pause(
+                openai_dive::v1::resources::chat::ChatMessage::Assistant {
+                    content: None,
+                    reasoning: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    name: None,
+                    audio: None,
+                    refusal: None,
+                },
+            ))
+        }
+    }
+
+    async fn app_with_agent() -> App<'static> {
+        let mut app = App::new();
+        let mut agent = AgentBuilder::with_brain(Box::new(PauseBrain)).build();
+        let controller = agent.controller();
+        let events = agent.watch();
+        let handle = tokio::spawn(async move {
+            let _ = agent.run().await;
+        });
+        app.agent = Some(AppRunningAgent {
+            handle,
+            controller,
+            events,
+            tools: Vec::new(),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        app
+    }
+
+    #[tokio::test]
+    async fn effort_command_shows_sets_clears_and_rejects() {
+        let mut app = app_with_agent().await;
+
+        CommandRegistry::dispatch("/effort", &mut app)
+            .await
+            .unwrap();
+
+        CommandRegistry::dispatch("/effort high", &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.session_effort, Some(ThinkingLevel::High));
+        assert_eq!(
+            app.agent
+                .as_ref()
+                .unwrap()
+                .controller
+                .reasoning_effort()
+                .await
+                .unwrap(),
+            Some(ThinkingLevel::High)
+        );
+
+        CommandRegistry::dispatch("/effort", &mut app)
+            .await
+            .unwrap();
+
+        CommandRegistry::dispatch("/effort auto", &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.session_effort, None);
+        assert_eq!(
+            app.agent
+                .as_ref()
+                .unwrap()
+                .controller
+                .reasoning_effort()
+                .await
+                .unwrap(),
+            None
+        );
+
+        CommandRegistry::dispatch("/effort nope", &mut app)
+            .await
+            .unwrap();
+
+        if let Some(agent) = app.agent.take() {
+            let _ = agent.controller.terminate().await;
+            let _ = agent.handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn effort_command_rejects_extra_arguments() {
+        let mut app = app_with_agent().await;
+
+        CommandRegistry::dispatch("/effort high", &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.session_effort, Some(ThinkingLevel::High));
+
+        CommandRegistry::dispatch("/effort high low", &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.session_effort, Some(ThinkingLevel::High));
+        assert_eq!(
+            app.agent
+                .as_ref()
+                .unwrap()
+                .controller
+                .reasoning_effort()
+                .await
+                .unwrap(),
+            Some(ThinkingLevel::High)
+        );
+
+        if let Some(agent) = app.agent.take() {
+            let _ = agent.controller.terminate().await;
+            let _ = agent.handle.await;
+        }
     }
 }

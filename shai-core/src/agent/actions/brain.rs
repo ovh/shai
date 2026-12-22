@@ -23,6 +23,7 @@ impl AgentCore {
         let method = self.method;
         let max_trace_chars = self.tool_ctx.compaction_config.max_trace_chars;
         let temperature = *self.temperature.read().await;
+        let reasoning_effort = *self.reasoning_effort.read().await;
         let is_plan_mode = self.tool_ctx.claims.read().await.is_plan_mode();
         let active_prompts = self.tool_ctx.claims.read().await.active_prompts().to_vec();
         let tool_call_count = *self.tool_ctx.tool_budget.count.read().await;
@@ -39,6 +40,7 @@ impl AgentCore {
             method,
             max_trace_chars,
             temperature,
+            reasoning_effort,
             is_plan_mode,
             active_prompts,
             tool_call_metadata: self.tool_ctx.tool_cache.tool_call_metadata.clone(),

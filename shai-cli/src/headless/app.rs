@@ -38,6 +38,7 @@ pub enum AgentKind {
 pub struct AppHeadless {
     kind: AgentKind,
     temperature: Option<f32>,
+    reasoning_effort: Option<shai_core::tools::task::ThinkingLevel>,
     session_options: SessionOptions,
 }
 
@@ -46,6 +47,7 @@ impl AppHeadless {
         Self {
             kind: AgentKind::Coder,
             temperature: None,
+            reasoning_effort: None,
             session_options: SessionOptions::default(),
         }
     }
@@ -56,6 +58,10 @@ impl AppHeadless {
 
     pub fn set_temperature(&mut self, temperature: f32) {
         self.temperature = Some(temperature);
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<shai_core::tools::task::ThinkingLevel>) {
+        self.reasoning_effort = effort;
     }
 
     pub async fn run(
@@ -156,6 +162,9 @@ impl AppHeadless {
 
         if let Some(temp) = self.temperature {
             *agent.temperature.write().await = temp;
+        }
+        if let Some(effort) = self.reasoning_effort {
+            *agent.reasoning_effort.write().await = Some(effort);
         }
 
         // One line on stderr per option that is on, or that was asked for and

@@ -56,6 +56,8 @@ pub struct App<'a> {
     pub(crate) initial_modal: InitialModal,
     pub(crate) initial_prompt: Option<String>,
     pub(crate) session_options: SessionOptions,
+    /// Session reasoning effort from `--effort` or `/effort`. `None` is `auto`.
+    pub(crate) session_effort: Option<shai_core::tools::task::ThinkingLevel>,
     /// Lines about the session's options that are waiting to be shown.
     pub(crate) session_notices: Vec<String>,
     /// Agents this session has started so far.
@@ -64,6 +66,10 @@ pub struct App<'a> {
 }
 
 impl App<'_> {
+    pub fn set_session_effort(&mut self, effort: Option<shai_core::tools::task::ThinkingLevel>) {
+        self.session_effort = effort;
+    }
+
     pub async fn start_agent(
         &mut self,
         agent_name: Option<&str>,
@@ -115,6 +121,8 @@ impl App<'_> {
         // session from one agent to the next, and so does its review counter.
         let notices = self.session_options.arm(&mut agent);
         self.session_notices.extend(notices);
+
+        *agent.reasoning_effort.write().await = self.session_effort;
 
         let banner = if let Some(name) = agent_name {
             format!(
@@ -431,6 +439,7 @@ impl App<'_> {
             initial_modal: InitialModal::None,
             initial_prompt: None,
             session_options: SessionOptions::default(),
+            session_effort: None,
             session_notices: Vec::new(),
             agents_started: 0,
             event_reader: None,

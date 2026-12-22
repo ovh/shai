@@ -84,7 +84,7 @@ impl ThinkingLevel {
             "medium" => Ok(Some(Self::Medium)),
             "high" => Ok(Some(Self::High)),
             other => Err(format!(
-                "unsupported thinking-level {other:?}; use off, minimal, low, medium, high or auto"
+                "unsupported thinking-level {other:?}; use auto, off, none, minimal, low, medium, or high"
             )),
         }
     }
@@ -98,6 +98,23 @@ impl ThinkingLevel {
             Self::Medium => ReasoningEffort::Medium,
             Self::High => ReasoningEffort::High,
         }
+    }
+
+    /// Canonical name shown to the user (`/effort`, `--effort`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkingLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -708,5 +725,50 @@ mod tests {
                 .map(|l| l.reasoning_effort()),
             Some(ReasoningEffort::High)
         );
+    }
+
+    #[test]
+    fn thinking_level_parse_and_display() {
+        assert_eq!(ThinkingLevel::parse("").unwrap(), None);
+        assert_eq!(ThinkingLevel::parse("auto").unwrap(), None);
+        assert_eq!(ThinkingLevel::parse(" AUTO ").unwrap(), None);
+        assert_eq!(
+            ThinkingLevel::parse("off").unwrap(),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            ThinkingLevel::parse("none").unwrap(),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            ThinkingLevel::parse("minimal").unwrap(),
+            Some(ThinkingLevel::Minimal)
+        );
+        assert_eq!(
+            ThinkingLevel::parse("low").unwrap(),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            ThinkingLevel::parse("medium").unwrap(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            ThinkingLevel::parse("high").unwrap(),
+            Some(ThinkingLevel::High)
+        );
+
+        assert_eq!(ThinkingLevel::Off.as_str(), "off");
+        assert_eq!(ThinkingLevel::Minimal.as_str(), "minimal");
+        assert_eq!(ThinkingLevel::Off.to_string(), "off");
+        assert_eq!(ThinkingLevel::Minimal.to_string(), "minimal");
+        assert_eq!(ThinkingLevel::Low.to_string(), "low");
+        assert_eq!(ThinkingLevel::Medium.to_string(), "medium");
+        assert_eq!(ThinkingLevel::High.to_string(), "high");
+
+        let err = ThinkingLevel::parse("xhigh").unwrap_err();
+        assert!(err.contains("unsupported thinking-level"), "{err}");
+        assert!(err.contains("auto"), "{err}");
+        assert!(err.contains("none"), "{err}");
+        assert!(err.contains("minimal"), "{err}");
     }
 }

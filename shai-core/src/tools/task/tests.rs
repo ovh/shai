@@ -362,6 +362,27 @@ async fn pinned_model_and_thinking_level_are_used() {
 }
 
 #[tokio::test]
+async fn a_subagent_without_thinking_level_does_not_inherit_session_effort() {
+    let script = Script::new(vec![text("found 3 callers")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "General worker.")],
+        no_models(),
+        &["read", "ls"],
+        ClaimManager::new(),
+    );
+    *parent.agent.reasoning_effort.write().await = Some(crate::tools::task::ThinkingLevel::High);
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "task", "task": "find the callers"}))
+            .await,
+    );
+    let served = script.served();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].reasoning_effort, None);
+}
+
+#[tokio::test]
 async fn unusable_pinned_models_are_an_error_not_a_fallback() {
     let script = Script::new(vec![text("should not run")]);
     let parent = Parent::new(

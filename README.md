@@ -183,6 +183,7 @@ They are discovered from `.shai/skills/` (project), `~/.config/shai/skills/` (gl
 | `/restore [index\|id]` | Restore a previous session |
 | `/latest` | Restore the most recent session |
 | `/temp <float>` | Set sampling temperature |
+| `/effort [level]` | Show or set reasoning effort. Sends `reasoning_effort` on OpenAI-compatible providers; models that do not support it may reject non-`auto` values. Anthropic extended thinking is not yet supported. |
 | `/tc <method>` | Set tool call method (`auto`, `fc`, `fc2`, `so`) |
 | `/theme [dark\|light\|toggle]` | Set or toggle theme |
 | `/tokens` | Display token usage |

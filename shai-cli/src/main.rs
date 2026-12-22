@@ -55,6 +55,18 @@ use crate::headless::tools::list_all_tools;
 /// Sentinel value for `--restore` used without a session ID (opens the picker).
 const RESTORE_PICKER_SENTINEL: &str = "@picker";
 
+/// Parsed `--effort` value. The inner `None` is `auto`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffortArg(Option<shai_core::tools::task::ThinkingLevel>);
+
+fn parse_effort_arg(value: &str) -> Result<EffortArg, String> {
+    shai_core::tools::task::ThinkingLevel::parse(value).map(EffortArg)
+}
+
+fn cli_session_effort(cli: &Cli) -> Option<shai_core::tools::task::ThinkingLevel> {
+    cli.effort.as_ref().and_then(|effort| effort.0)
+}
+
 #[derive(Parser)]
 #[command(name = "shai")]
 #[command(about = "SHAI - Smart terminal wrapper with advanced features")]
@@ -84,6 +96,9 @@ struct Cli {
     /// Set the LLM sampling temperature (default: 0.0)
     #[arg(long)]
     temperature: Option<f32>,
+    /// Set the model reasoning effort: auto, off, none, minimal, low, medium, high
+    #[arg(long, value_name = "LEVEL", value_parser = parse_effort_arg)]
+    effort: Option<EffortArg>,
     /// Show version information
     #[arg(short, long)]
     version: bool,
@@ -218,6 +233,7 @@ fn starts_session(cli: &Cli) -> bool {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let session_starts = starts_session(&cli);
+    let session_effort = cli_session_effort(&cli);
     default_config(cli.default_shai_config_url).await;
 
     // Session options are resolved only for the commands that start a
@@ -264,7 +280,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 list_agents();
             }
             Some(name) => {
-                handle_main(Some(name.to_string()), None, None, session_options.clone()).await?;
+                handle_main(
+                    Some(name.to_string()),
+                    None,
+                    None,
+                    session_options.clone(),
+                    session_effort,
+                )
+                .await?;
             }
             None => {
                 handle_main(
@@ -272,6 +295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                     Some(tui::app::InitialModal::AgentPicker),
                     session_options.clone(),
+                    session_effort,
                 )
                 .await?;
             }
@@ -285,10 +309,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                 };
-                handle_main(None, restore_id, None, session_options.clone()).await?;
+                handle_main(
+                    None,
+                    restore_id,
+                    None,
+                    session_options.clone(),
+                    session_effort,
+                )
+                .await?;
             }
             Some(id) => {
-                handle_main(None, Some(id.to_string()), None, session_options.clone()).await?;
+                handle_main(
+                    None,
+                    Some(id.to_string()),
+                    None,
+                    session_options.clone(),
+                    session_effort,
+                )
+                .await?;
             }
             None => {
                 handle_main(
@@ -296,6 +334,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                     Some(tui::app::InitialModal::SessionPicker),
                     session_options.clone(),
+                    session_effort,
                 )
                 .await?;
             }
@@ -377,6 +416,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     trace: cli.trace,
                     agent_name: cli.agent,
                     temperature: cli.temperature,
+                    effort: session_effort,
                     yes: cli.yes,
                     session_options: session_options.clone(),
                 })
@@ -399,6 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cli.agent.clone(),
                         stdin_content,
                         session_options.clone(),
+                        session_effort,
                     )
                     .await?;
                     return Ok(());
@@ -411,6 +452,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         trace: cli.trace,
                         agent_name: cli.agent,
                         temperature: cli.temperature,
+                        effort: session_effort,
                         yes: cli.yes,
                         session_options: session_options.clone(),
                     })
@@ -427,6 +469,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                     Some(tui::app::InitialModal::SessionPicker),
                     session_options.clone(),
+                    session_effort,
                 )
                 .await?;
                 return Ok(());
@@ -442,7 +485,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 cli.restore.clone()
             };
-            handle_main(cli.agent.clone(), restore_id, None, session_options.clone()).await?;
+            handle_main(
+                cli.agent.clone(),
+                restore_id,
+                None,
+                session_options.clone(),
+                session_effort,
+            )
+            .await?;
         }
     }
 
@@ -490,9 +540,11 @@ async fn handle_main(
     restore_session_id: Option<String>,
     initial_modal: Option<tui::app::InitialModal>,
     session_options: SessionOptions,
+    effort: Option<shai_core::tools::task::ThinkingLevel>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     app.session_options = session_options;
+    app.set_session_effort(effort);
     if let Some(modal) = initial_modal {
         app.initial_modal = modal;
     }
@@ -506,9 +558,11 @@ async fn handle_main_with_prompt(
     agent_name: Option<String>,
     prompt: String,
     session_options: SessionOptions,
+    effort: Option<shai_core::tools::task::ThinkingLevel>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     app.session_options = session_options;
+    app.set_session_effort(effort);
     app.initial_prompt = Some(prompt);
     if let Err(e) = app.run(agent_name, None).await {
         eprintln!("error: {}", e)
@@ -536,6 +590,7 @@ struct HeadlessRun {
     trace: bool,
     agent_name: Option<String>,
     temperature: Option<f32>,
+    effort: Option<shai_core::tools::task::ThinkingLevel>,
     /// `--yes`: allow tools that write, run bash or use the network.
     yes: bool,
     session_options: SessionOptions,
@@ -549,6 +604,7 @@ async fn handle_fix(run: HeadlessRun) -> Result<(), Box<dyn std::error::Error>> 
         trace,
         agent_name,
         temperature,
+        effort,
         session_options,
         yes,
     } = run;
@@ -564,6 +620,7 @@ async fn handle_fix(run: HeadlessRun) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(temp) = temperature {
         app.set_temperature(temp);
     }
+    app.set_reasoning_effort(effort);
     app.set_session_options(session_options);
     app.run(initial_trace, tools, remove, trace, agent_name, yes)
         .await
@@ -957,6 +1014,46 @@ mod cli_tests {
         assert!(cli.advisor);
         assert!(matches!(cli.command, Some(Commands::Agent { .. })));
         assert!(Cli::try_parse_from(["shai", "--advisor=yes"]).is_err());
+    }
+
+    #[test]
+    fn effort_flag_parses_valid_levels_and_rejects_unknown() {
+        use shai_core::tools::task::ThinkingLevel;
+
+        assert!(Cli::try_parse_from(["shai"]).unwrap().effort.is_none());
+
+        let cli = Cli::try_parse_from(["shai", "--effort", "high"]).unwrap();
+        assert_eq!(cli_session_effort(&cli), Some(ThinkingLevel::High));
+
+        let cli = Cli::try_parse_from(["shai", "--effort", "auto", "-p", "do it"]).unwrap();
+        assert_eq!(cli_session_effort(&cli), None);
+        assert!(cli.effort.is_some());
+
+        let cli = Cli::try_parse_from(["shai", "--effort", "off"]).unwrap();
+        assert_eq!(cli_session_effort(&cli), Some(ThinkingLevel::Off));
+
+        let cli = Cli::try_parse_from(["shai", "--effort", "none"]).unwrap();
+        assert_eq!(cli_session_effort(&cli), Some(ThinkingLevel::Off));
+
+        for level in ["minimal", "low", "medium"] {
+            let cli = Cli::try_parse_from(["shai", "--effort", level]).unwrap();
+            assert_eq!(
+                cli_session_effort(&cli).map(|l| l.as_str()),
+                Some(level),
+                "{level}"
+            );
+        }
+
+        let err = match Cli::try_parse_from(["shai", "--effort", "xhigh"]) {
+            Ok(_) => panic!("invalid --effort must fail"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unsupported thinking-level") || msg.contains("invalid value"),
+            "{msg}"
+        );
+        assert!(msg.contains("auto") || msg.contains("minimal"), "{msg}");
     }
 
     #[test]

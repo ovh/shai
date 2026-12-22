@@ -12,6 +12,7 @@ use tracing::debug;
 use crate::agent::brain::ThinkerDecision;
 use crate::agent::brain::ToolBudgetRef;
 use crate::agent::{AgentBuilder, AgentCore, AgentError, Brain, ThinkerContext};
+use crate::tools::task::ThinkingLevel;
 use crate::tools::types::{ContainsAnyTool, IntoToolBox};
 
 use super::prompt::{get_todo_read, render_system_prompt_template, PLAN_MODE_PROMPT};
@@ -24,7 +25,8 @@ pub struct CoderBrain {
     pub system_prompt_template: String,
     pub temperature: f32,
     pub cached_prompt: Option<String>,
-    /// Sent as `reasoning_effort` on every request when set.
+    /// Sent as `reasoning_effort` on every request when set. When `None`,
+    /// the session level from `--effort` or `/effort` is sent instead.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -59,9 +61,25 @@ impl CoderBrain {
     }
 
     /// Ask the model for this reasoning effort (`None`: do not ask).
+    ///
+    /// Sets [`Self::reasoning_effort`]. A `Some` value is sent as-is and is
+    /// not overridden by the session `/effort`; `None` lets the session
+    /// level apply.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    /// Effort sent on the next request: the brain's own
+    /// [`Self::reasoning_effort`] wins when set, otherwise the session level
+    /// from the thinker context.
+    pub(crate) fn effective_reasoning_effort(
+        &self,
+        session: Option<ThinkingLevel>,
+    ) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+            .clone()
+            .or_else(|| session.map(ThinkingLevel::reasoning_effort))
     }
 }
 
@@ -180,7 +198,7 @@ impl Brain for CoderBrain {
             .temperature(context.temperature)
             .build()
             .map_err(|e| AgentError::LlmError(e.to_string()))?;
-        request.reasoning_effort = self.reasoning_effort.clone();
+        request.reasoning_effort = self.effective_reasoning_effort(context.reasoning_effort);
 
         let brain_decision = self
             .llm

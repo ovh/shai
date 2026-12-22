@@ -14,6 +14,8 @@ pub struct ThinkerContext {
     pub method: ToolCallMethod,
     pub max_trace_chars: usize,
     pub temperature: f32,
+    /// Session reasoning effort. `None` means do not send one (`auto`).
+    pub reasoning_effort: Option<crate::tools::task::ThinkingLevel>,
     pub is_plan_mode: bool,
     pub active_prompts: Vec<String>,
     pub tool_call_metadata:
