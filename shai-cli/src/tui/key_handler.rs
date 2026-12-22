@@ -441,6 +441,19 @@ impl App<'_> {
         Ok(())
     }
 
+    pub(crate) async fn submit_user_input(&mut self, input: String) {
+        // Submitting a message implies the user wants to follow the conversation
+        self.renderer.history_mut().scroll_to_bottom();
+        if let Some(ref agent) = self.agent {
+            if agent.controller.send_user_input(input).await.is_err() {
+                self.notify(
+                    "channel with agent closed. Please restart the app",
+                    Duration::from_secs(3),
+                );
+            }
+        }
+    }
+
     pub(crate) async fn handle_user_action(&mut self, action: UserAction) -> io::Result<()> {
         match action {
             UserAction::Nope => {}
@@ -451,21 +464,7 @@ impl App<'_> {
                 }
             }
             UserAction::UserInput { input } => {
-                // Submitting a message implies the user wants to follow the conversation
-                self.renderer.history_mut().scroll_to_bottom();
-                if let Some(ref agent) = self.agent {
-                    if agent
-                        .controller
-                        .send_user_input(input.clone())
-                        .await
-                        .is_err()
-                    {
-                        self.notify(
-                            "channel with agent closed. Please restart the app",
-                            Duration::from_secs(3),
-                        );
-                    }
-                }
+                self.submit_user_input(input).await;
             }
             UserAction::UserAppCommand { command } => {
                 let _ = super::command::CommandRegistry::dispatch(&command, self).await;
