@@ -1,5 +1,6 @@
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use shai_llm::LlmClient;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -34,6 +35,10 @@ pub struct AgentBuilder {
     pub working_dir: Option<String>,
     pub todo_storage: Option<Arc<TodoStorage>>,
     pub mcp_status: Vec<McpServerStatus>,
+    redaction_secrets: Vec<(String, String)>,
+    /// Configured provider values that the agent keeps out of the model it
+    /// reports, from every configured provider.
+    display_secrets: Vec<String>,
 }
 
 impl AgentBuilder {
@@ -62,17 +67,24 @@ impl AgentBuilder {
             AgentError::ConfigurationError(format!("Failed to get LLM from config: {}", e))
         })?;
 
+        Ok(Self::default_with_llm(Arc::new(llm_client), model)
+            .with_config_display_secrets(ShaiConfig::load().ok().as_ref()))
+    }
+
+    /// Like [`AgentBuilder::default`], on an LLM client the caller already
+    /// built, so that the config is not loaded again.
+    pub fn default_with_llm(llm_client: Arc<LlmClient>, model: String) -> Self {
         // Create default brain
-        let brain = Box::new(CoderBrain::new(Arc::new(llm_client), model));
+        let brain = Box::new(CoderBrain::new(llm_client, model));
 
         // Create default toolbox (using ToolConfig from shai-cli)
         // For now, create basic tools - we can expand this later
         let fs_log = Arc::new(FsOperationLog::new());
         let (tools, todo_storage) = Self::create_default_tools(fs_log.clone());
 
-        Ok(Self::with_brain(brain)
+        Self::with_brain(brain)
             .tools(tools)
-            .set_todo_storage(todo_storage))
+            .set_todo_storage(todo_storage)
     }
 
     /// Create AgentBuilder with a specific brain
@@ -90,6 +102,8 @@ impl AgentBuilder {
             working_dir: None,
             todo_storage: None,
             mcp_status: Vec::new(),
+            redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -112,6 +126,8 @@ impl AgentBuilder {
             working_dir: parent.working_dir.clone(),
             todo_storage: Some(parent.todo_storage.clone()),
             mcp_status: Vec::new(),
+            redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -200,7 +216,7 @@ impl AgentBuilder {
             .todo_storage
             .unwrap_or_else(|| Arc::new(TodoStorage::new()));
 
-        AgentCore::new(
+        let mut agent = AgentCore::new(
             self.session_id.clone(),
             self.brain,
             self.trace,
@@ -211,7 +227,21 @@ impl AgentBuilder {
             self.fs_operation_log,
             self.working_dir,
             todo_storage,
-        )
+        );
+        agent.redaction_secrets = self.redaction_secrets;
+        agent.display_secrets = self.display_secrets;
+        agent
+    }
+
+    /// Also keep the configured provider values of the given config out of
+    /// the model the agent reports.
+    pub fn with_config_display_secrets(mut self, config: Option<&ShaiConfig>) -> Self {
+        for value in crate::config::model_switch::provider_secret_values(config) {
+            if !self.display_secrets.contains(&value) {
+                self.display_secrets.push(value);
+            }
+        }
+        self
     }
 
     /// Create an AgentBuilder from an AgentConfig
@@ -264,6 +294,16 @@ impl AgentBuilder {
         builder.verification_config = config.verification.clone();
         builder.fs_operation_log = fs_log;
         builder.mcp_status = mcp_status;
+        builder.redaction_secrets = agent_redaction_secrets(&config, |key| std::env::var(key).ok());
+        // Values from the agent file need not be in the environment: keep
+        // them out of provider requests as well.
+        remember_agent_secrets(&config.llm_provider.provider, &builder.redaction_secrets);
+        builder = builder.with_config_display_secrets(ShaiConfig::load().ok().as_ref());
+        for value in config.llm_provider.env_vars.values() {
+            if !value.is_empty() && !builder.display_secrets.contains(value) {
+                builder.display_secrets.push(value.clone());
+            }
+        }
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)
@@ -502,5 +542,456 @@ impl AgentBuilder {
         // SSE and Stdio don't need OAuth handling for now
 
         Ok(config_changed)
+    }
+}
+
+/// Provider credential names read when a client is built.
+fn provider_credential_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "openai_compatible" => &["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
+        "ollama" => &["OLLAMA_API_KEY", "OLLAMA_BASE_URL"],
+        "ovhcloud" => &["OVH_API_KEY", "OVH_BASE_URL"],
+        _ => &[],
+    }
+}
+
+/// Provider and MCP values an advisor should keep out of what it is sent.
+///
+/// [`LlmClient::create_provider`] takes a credential from the agent's
+/// `env_vars` and, when it is missing there, from the environment. The same
+/// lookup is done here, through `env`, so that a value the client was
+/// actually built with is known even when the agent file leaves it out.
+fn agent_redaction_secrets(
+    config: &AgentConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let entry: &HashMap<String, String> = &config.llm_provider.env_vars;
+    let mut secrets: Vec<(String, String)> = entry
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for key in provider_credential_names(&config.llm_provider.provider) {
+        let value = entry.get(*key).cloned().or_else(|| env(key));
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            if !secrets.iter().any(|(_, existing)| *existing == value) {
+                secrets.push(((*key).to_string(), value));
+            }
+        }
+    }
+    for mcp in config.tools.mcp.values() {
+        for (name, value) in crate::advisor::mcp_settings(&mcp.config) {
+            secrets.push((name.to_string(), value));
+        }
+    }
+    secrets
+}
+
+/// Have every scrubber of the process know the secrets among an agent's
+/// settings, by the rules used for the environment: a value whose name says
+/// it is a credential (a plain word under a name that only suggests one is
+/// not), the password of any URL value, and, whatever their form, the
+/// provider's own API keys and MCP access tokens. A base URL is not a key:
+/// a plain `http://localhost:11434/v1` stays readable. One with any userinfo,
+/// a query, a fragment or a token-like path segment is remembered whole, and
+/// the password in it as well. The address of a named agent's MCP server
+/// follows the same rule.
+fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
+    let credentials = provider_credential_names(provider);
+    for (name, value) in settings {
+        // Names are compared as the rule for the environment reads them,
+        // whatever their case.
+        let upper = name.to_ascii_uppercase();
+        let named = credentials.contains(&upper.as_str());
+        let is_key = named && !upper.ends_with("_BASE_URL");
+        let is_address = ((named && upper.ends_with("_BASE_URL")) || upper == "MCP_SERVER_URL")
+            && shai_llm::secrets::address_is_hidden_whole(value);
+        if shai_llm::secrets::env_value_is_secret(name, value)
+            || upper == "MCP_ACCESS_TOKEN"
+            || is_key
+        {
+            shai_llm::secrets::remember(value);
+        }
+        if is_address {
+            // The address whole, and the user name and secret query values
+            // in it, which may be written apart from the address.
+            shai_llm::secrets::remember_address(value);
+        }
+        for password in shai_llm::secrets::url_password_forms(value) {
+            shai_llm::secrets::remember(&password);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_env::ENV_TEST_LOCK;
+
+    fn named_openai(env_vars: serde_json::Value) -> AgentConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "reviewer",
+            "description": "has its own provider",
+            "llm_provider": {
+                "provider": "openai",
+                "env_vars": env_vars,
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }
+        }))
+        .expect("named openai agent should deserialize")
+    }
+
+    #[test]
+    fn a_named_agents_environment_key_is_collected_for_redaction() {
+        const KEY: &str = "OPENAI_API_KEY";
+        const VALUE: &str = "user-env-key-for-advisor-redaction";
+        let config = named_openai(serde_json::json!({}));
+
+        let secrets =
+            agent_redaction_secrets(&config, |key| (key == KEY).then(|| VALUE.to_string()));
+
+        assert!(
+            secrets
+                .iter()
+                .any(|(name, value)| name == KEY && value == VALUE),
+            "a key taken from the environment must be kept out of what the advisor is sent; known names: {:?}",
+            secrets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_agents_own_key_wins_over_the_environment_and_is_kept_once() {
+        const KEY: &str = "OPENAI_API_KEY";
+        let config = named_openai(serde_json::json!({ KEY: "from-the-agent-file" }));
+
+        let secrets =
+            agent_redaction_secrets(&config, |_| Some("from-the-environment".to_string()));
+
+        let values: Vec<&str> = secrets
+            .iter()
+            .filter(|(name, _)| name == KEY)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(values, vec!["from-the-agent-file"]);
+    }
+    #[test]
+    fn an_agent_setting_is_remembered_by_the_rules_of_the_environment() {
+        // The process-wide scrub setting is changed by tests that hold it.
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("db{}", "Pass7word".repeat(2));
+        let plain_key = format!("plain{}", "ProviderKey".repeat(2));
+        let settings = vec![
+            ("AUTH".to_string(), "production".to_string()),
+            (
+                "DATABASE_URL".to_string(),
+                format!("postgres://app:{password}@db.example.test/main"),
+            ),
+            ("OPENAI_API_KEY".to_string(), plain_key.clone()),
+        ];
+        remember_agent_secrets("openai", &settings);
+        // A scrubber of the process environment: the one that follows what
+        // the process remembers. Scrubbing must be on for this to mean
+        // anything: fail rather than pass without checking.
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        // A plain word under a name that only suggests a credential.
+        assert_eq!(
+            scrubber.scrub_text("Deploy to production"),
+            "Deploy to production"
+        );
+        // The password of a URL, whatever the variable's name.
+        let scrubbed = scrubber.scrub_text(&format!("pw {password} db.example.test"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+        assert!(scrubbed.contains("db.example.test"), "{scrubbed}");
+        // The provider's key.
+        assert!(!scrubber.scrub_text(&plain_key).contains(&plain_key));
+    }
+
+    /// What the process-wide scrubber does to `use <url> now`, for a named
+    /// agent whose base URL is `url`. Fails rather than passes when
+    /// scrubbing is off.
+    fn scrubbed_base_url(url: &str) -> String {
+        remember_agent_secrets(
+            "openai_compatible",
+            &[("OPENAI_COMPATIBLE_BASE_URL".to_string(), url.to_string())],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(&format!("use {url} now"))
+    }
+
+    /// A base URL of this shape is replaced whole, and what is replaced
+    /// holds none of `secrets`.
+    fn assert_hidden_whole(url: &str, secrets: &[&str]) {
+        let scrubbed = scrubbed_base_url(url);
+        assert!(scrubbed.starts_with("use ") && scrubbed.ends_with(" now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains("::1"), "{scrubbed}");
+        for secret in secrets {
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+        }
+    }
+
+    #[test]
+    fn a_named_agents_plain_base_url_is_not_hidden() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let urls = [
+            "http://localhost:11434",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://models.example.test:8080/openai/deployments/chat-model/v1",
+            "https://models.example.test/api/v1beta/openai-compatible-gateway",
+        ];
+        for (provider, base_name) in [
+            ("ollama", "OLLAMA_BASE_URL"),
+            ("openai_compatible", "OPENAI_COMPATIBLE_BASE_URL"),
+            ("ovhcloud", "OVH_BASE_URL"),
+        ] {
+            for url in urls {
+                remember_agent_secrets(provider, &[(base_name.to_string(), url.to_string())]);
+            }
+        }
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        for url in urls {
+            let text = format!("curl {url}/chat");
+            assert_eq!(scrubber.scrub_text(&text), text);
+        }
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_password_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("url{}", "Pass5word".repeat(2));
+        assert_hidden_whole(
+            &format!("http://bot:{password}@models.example.test:8080/v1"),
+            &[&password, "bot:"],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_percent_encoded_password_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("p@ss/{}", "Word7".repeat(3));
+        let encoded = password.replace('@', "%40").replace('/', "%2F");
+        let scrubbed = scrubbed_base_url(&format!("http://bot:{encoded}@models.example.test/v1"));
+        assert!(!scrubbed.contains(&encoded), "{scrubbed}");
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        // The decoded password is known too, wherever it turns up.
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(!scrubber
+            .scrub_text(&format!("password is {password}"))
+            .contains(&password));
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_only_a_user_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Bq3Nv8Zt".repeat(2));
+        assert_hidden_whole(
+            &format!("https://{token}@models.example.test/v1"),
+            &[&token],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_query_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Cr4Mw9Yu".repeat(2));
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1?api_key={token}"),
+            &[&token],
+        );
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1?x=1&token={token}"),
+            &[&token],
+        );
+        // On an IPv6 host.
+        assert_hidden_whole(&format!("http://[::1]:11434/v1?api_key={token}"), &[&token]);
+    }
+
+    #[test]
+    fn a_named_agents_base_url_under_a_lower_case_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Lw5Kq2Hp".repeat(2));
+        let url = format!("https://models.example.test/v1?api_key={token}");
+        remember_agent_secrets(
+            "openai_compatible",
+            &[("openai_compatible_base_url".to_string(), url.clone())],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("use {url} now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_named_agents_mcp_settings_under_lower_case_names_are_hidden() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Mc4Jv7Rn".repeat(2));
+        let url = format!("https://mcp.example.test/v1?api_key={token}");
+        // A token that starts with a slash is only remembered because of
+        // its name: the rule for the environment leaves such values out.
+        let access = "/Zq8Lw3Kp5RtVn".to_string();
+        remember_agent_secrets(
+            "openai",
+            &[
+                ("mcp_server_url".to_string(), url.clone()),
+                ("mcp_access_token".to_string(), access.clone()),
+            ],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("use {url} and {access} now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains(&access), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_fragment_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Ds5Lx2Xv".repeat(2));
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1#{token}"),
+            &[&token],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_token_in_its_path_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let segment = format!("Ab1{}", "xY7q".repeat(5));
+        assert_hidden_whole(
+            &format!("https://models.example.test/{segment}/v1"),
+            &[&segment],
+        );
+    }
+
+    /// Remember what a named agent with one MCP server at `url` carries, the
+    /// way the builder does, and scrub `text` with a scrubber of the process.
+    fn scrubbed_named_agent_mcp(url: &str, text: &str) -> String {
+        let mut config = named_openai(serde_json::json!({"OPENAI_API_KEY": "k"}));
+        config.tools.mcp.insert(
+            "remote".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "config": {"type": "sse", "url": url}
+            }))
+            .expect("mcp config should deserialize"),
+        );
+        let settings = agent_redaction_secrets(&config, |_| None);
+        assert!(settings
+            .iter()
+            .any(|(name, value)| name == "MCP_SERVER_URL" && value == url));
+        remember_agent_secrets("openai", &settings);
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    fn assert_named_agent_mcp_hidden_whole(url: &str, secret: &str) {
+        let scrubbed = scrubbed_named_agent_mcp(url, &format!("connect to {url} now"));
+        assert!(!scrubbed.contains(secret), "{scrubbed}");
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_a_query_token_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Et6Ky3Wx".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://mcp.example.test/sse?api_key={token}"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_a_fragment_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Fu7Jz4Vy".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://mcp.example.test/sse#{token}"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_only_a_user_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Gv8Ha5Uz".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://{token}@mcp.example.test/sse"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_plain_mcp_address_stays_readable() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let url = "https://mcp.example.test/sse";
+        let text = format!("connect to {url} now");
+        assert_eq!(scrubbed_named_agent_mcp(url, &text), text);
+    }
+
+    #[test]
+    fn a_query_token_of_a_named_agents_base_url_is_scrubbed_in_a_request_line() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Hw9Gb6Ta".repeat(2));
+        let url = format!("https://host.test/v1?api_key={token}");
+        let line = format!("POST https://host.test/v1/chat/completions?api_key={token}");
+        assert_hidden_whole(&url, &[&token]);
+        let scrubbed = shai_llm::secrets::SecretScrubber::new().scrub_text(&line);
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(
+            scrubbed.contains("host.test/v1/chat/completions"),
+            "{scrubbed}"
+        );
+    }
+
+    #[test]
+    fn a_user_name_only_token_of_a_named_agents_base_url_is_scrubbed_on_its_own() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Ix2Fc7Sb".repeat(2));
+        scrubbed_base_url(&format!("https://{token}@models.example.test/v1"));
+        let scrubbed =
+            shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("user {token} here"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_short_or_benign_query_value_of_a_named_agents_base_url_is_not_scrubbed() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let word = format!("word{}", "benignly".repeat(2));
+        let url = format!("https://benign.example.test/v1?v=1&n=42&api-version={word}&format=json");
+        assert_hidden_whole(&url, &[]);
+        let text = format!("set v=1 and n=42 with api-version={word}");
+        assert_eq!(
+            shai_llm::secrets::SecretScrubber::new().scrub_text(&text),
+            text
+        );
     }
 }

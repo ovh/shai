@@ -95,6 +95,7 @@ The following slash commands are available in the TUI:
 |---------|-------------|
 | `/auth` | Configure AI provider (saves and restores conversation context) |
 | `/agent` | Switch agent (keeps conversation context) |
+| `/model [role\|provider/model\|model]` | Show the current model and configured roles and provider models in a picker, or switch the session model (keeps conversation context; only between turns) |
 | `/tc <method>` | Set tool call method: `auto`, `fc`, `fc2`, `so` |
 | `/temp <float>` | Set sampling temperature |
 | `/tokens` | Display token usage |
