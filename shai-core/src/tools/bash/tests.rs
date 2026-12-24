@@ -13,15 +13,62 @@ fn error_text(result: &crate::tools::types::ToolResult) -> String {
     }
 }
 
-/// Own working directory for tests that assert on exact output. The process
-/// cwd is shared across tests, and runner tests `set_current_dir` into a
-/// `TempDir` that is later deleted; a child inheriting that cwd prints
+/// Own working directory for bash tests so children never inherit a deleted
+/// process cwd. Runner tests `set_current_dir` into a `TempDir` that is later
+/// dropped; a child with `working_dir: None` then prints
 /// `shell-init: error retrieving current directory` on stderr, which the tool
-/// appends to stdout. Keep the returned `TempDir` alive for the whole test.
+/// appends after stdout (breaking exact-output assertions in the full lib suite).
+/// Keep the returned `TempDir` alive for the whole test.
 fn isolated_dir() -> (tempfile::TempDir, Option<String>) {
     let dir = tempfile::TempDir::new().expect("temp working dir");
     let path = dir.path().to_string_lossy().into_owned();
     (dir, Some(path))
+}
+
+/// Char-boundary-safe excerpt around stderr pollution (usually appended at the end).
+fn deleted_cwd_pollution_snippet(output: &str) -> String {
+    const RADIUS: usize = 120;
+    const NEEDLES: [&str; 2] = [
+        "shell-init: error retrieving current directory",
+        "\n--- STDERR ---\n",
+    ];
+    let at = NEEDLES
+        .iter()
+        .find_map(|needle| output.find(needle))
+        .unwrap_or_else(|| output.len().saturating_sub(RADIUS));
+    let lo_target = at.saturating_sub(RADIUS);
+    let hi_target = (at + RADIUS).min(output.len());
+    let lo = (0..=lo_target)
+        .rev()
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(0);
+    let hi = (hi_target..=output.len())
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(output.len());
+    let mut snippet = String::new();
+    if lo > 0 {
+        snippet.push_str("...");
+    }
+    snippet.push_str(&output[lo..hi]);
+    if hi < output.len() {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
+/// These commands are stdout-only; stderr appended by the tool means the child
+/// inherited a bad cwd (see `isolated_dir`).
+fn assert_no_deleted_cwd_pollution(output: &str) {
+    assert!(
+        !output.contains("shell-init: error retrieving current directory"),
+        "bash child inherited a deleted process cwd: {}",
+        deleted_cwd_pollution_snippet(output)
+    );
+    assert!(
+        !output.contains("\n--- STDERR ---\n"),
+        "unexpected stderr on a stdout-only command: {}",
+        deleted_cwd_pollution_snippet(output)
+    );
 }
 
 #[test]
@@ -43,11 +90,12 @@ async fn test_bash_tool_creation() {
 
 #[tokio::test]
 async fn test_bash_tool_execution() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::new();
     let params = BashToolParams {
         command: "echo hello".to_string(),
         timeout: Some(30),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
 
@@ -66,11 +114,12 @@ async fn test_bash_tool_execution() {
 
 #[tokio::test]
 async fn test_timeout_keeps_partial_stdout() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::new();
     let params = BashToolParams {
         command: "echo PARTIAL_MARKER; sleep 5".to_string(),
         timeout: Some(1),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
 
@@ -117,6 +166,7 @@ async fn test_timeout_keeps_partial_stdout() {
 
 #[tokio::test]
 async fn test_omitted_timeout_uses_default_from_config() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 1,
         max_timeout_secs: 1800,
@@ -124,7 +174,7 @@ async fn test_omitted_timeout_uses_default_from_config() {
     let params = BashToolParams {
         command: "echo BEFORE; sleep 5".to_string(),
         timeout: None,
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let result = Tool::execute(&tool, params, None).await;
@@ -137,6 +187,7 @@ async fn test_omitted_timeout_uses_default_from_config() {
 #[tokio::test]
 async fn test_model_timeout_zero_uses_default_not_unlimited() {
     // A model passing timeout:0 must not disable the hang fix.
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 1,
         max_timeout_secs: 1800,
@@ -144,7 +195,7 @@ async fn test_model_timeout_zero_uses_default_not_unlimited() {
     let params = BashToolParams {
         command: "echo ZERO_IGNORED; sleep 5".to_string(),
         timeout: Some(0),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -161,6 +212,7 @@ async fn test_model_timeout_zero_uses_default_not_unlimited() {
 
 #[tokio::test]
 async fn test_max_timeout_caps_huge_value() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 300,
         max_timeout_secs: 1,
@@ -168,7 +220,7 @@ async fn test_max_timeout_caps_huge_value() {
     let params = BashToolParams {
         command: "echo CAPPED; sleep 5".to_string(),
         timeout: Some(99999),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -186,6 +238,7 @@ async fn test_max_timeout_caps_huge_value() {
 #[tokio::test]
 async fn test_drain_buffer_bounded_under_flood() {
     // Flooding stdout must not grow the drain buffer without bound.
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 5,
         max_timeout_secs: 5,
@@ -193,7 +246,7 @@ async fn test_drain_buffer_bounded_under_flood() {
     let params = BashToolParams {
         command: r#"python3 -c "import sys; sys.stdout.buffer.write(b'x'*200000); sys.stdout.buffer.flush(); import time; time.sleep(5)""#.to_string(),
         timeout: Some(1),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -228,8 +281,14 @@ async fn test_drain_truncation_keeps_utf8_char_boundary() {
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
+        // Expected marker written out independently of drain_truncation_marker(),
+        // so a regression in the production formatter cannot pass this test.
+        assert_eq!(super::bash::DRAIN_BUFFER_MAX_BYTES, 65536);
+        const EXPECTED_MARKER: &str =
+            "\u{2026}[truncated: earlier output omitted, keeping last 65536 bytes]\u{2026}\n";
         let body = output
-            .strip_prefix(super::bash::drain_truncation_marker().as_str())
+            .strip_prefix(EXPECTED_MARKER)
             .expect("successful output over cap must carry the truncation marker");
         assert!(!body.contains('\u{FFFD}'), "tail started mid-character");
         assert!(body.chars().all(|c| c == '€'));
@@ -260,6 +319,7 @@ sys.stdout.buffer.flush()
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
         assert!(
             output.contains("truncated: earlier output omitted"),
             "missing truncation marker: {}",
@@ -311,6 +371,7 @@ sys.stdout.buffer.flush()
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
         assert!(
             !output.contains('\u{FFFD}'),
             "replacement char present: corrupted UTF-8 across chunk boundary"
@@ -319,5 +380,302 @@ sys.stdout.buffer.flush()
         let euros: String = output.chars().skip(8191).collect();
         assert_eq!(euros.chars().count(), 2000);
         assert!(euros.chars().all(|c| c == '€'), "unexpected char after pad");
+    }
+}
+
+#[tokio::test]
+async fn test_secret_env_vars_not_inherited() {
+    // Unique names: the process env is shared with tests running in parallel.
+    const SECRET: &str = "SHAI_TEST_SCRUB_FOO_API_KEY";
+    const PLAIN: &str = "SHAI_TEST_SCRUB_PLAIN";
+    const DB_URL: &str = "SHAI_TEST_SCRUB_DB_URL";
+    const PLAIN_URL: &str = "SHAI_TEST_SCRUB_PLAIN_URL";
+    std::env::set_var(SECRET, "sk-should-not-leak");
+    std::env::set_var(PLAIN, "kept");
+    std::env::set_var(DB_URL, "postgres://app:pw-should-not-leak@db/app");
+    std::env::set_var(PLAIN_URL, "https://example.com/v1");
+
+    let (_wd_guard, wd) = isolated_dir();
+    let tool = BashTool::new();
+    let params = BashToolParams {
+        command: "env".to_string(),
+        timeout: Some(15),
+        working_dir: wd,
+        env: HashMap::new(),
+    };
+    let result = Tool::execute(&tool, params, None).await;
+    // env_remove applies to the child only; the shai process keeps its env.
+    let parent_still_has_it = std::env::var(SECRET).is_ok();
+    for name in [SECRET, PLAIN, DB_URL, PLAIN_URL] {
+        std::env::remove_var(name);
+    }
+    assert!(parent_still_has_it);
+
+    assert!(result.is_success(), "{:?}", result);
+    if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert!(!output.contains(SECRET), "secret var leaked: {output}");
+        assert!(!output.contains("sk-should-not-leak"));
+        assert!(output.lines().any(|l| l.starts_with("PATH=")), "{output}");
+        assert!(output.contains("SHAI_TEST_SCRUB_PLAIN=kept"), "{output}");
+        assert!(!output.contains("pw-should-not-leak"), "url creds leaked");
+        assert!(
+            output.contains("SHAI_TEST_SCRUB_PLAIN_URL=https://example.com/v1"),
+            "{output}"
+        );
+    }
+}
+
+// --- cancellation must take the whole process group down (unix) -------------
+
+#[cfg(unix)]
+mod cancel_kills_group {
+    use super::*;
+    use crate::tools::test_proc::{process_is_alive as is_alive, KillRecorded};
+    use crate::tools::types::ToolResult;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    /// bash (leader) -> sh (child) -> sleep (grandchild), plus a direct sleep.
+    /// Each PID is written to its own file in `dir`.
+    const GROUP_CMD: &str = "echo $$ > leader.pid; \
+         sh -c 'echo $$ > child.pid; sleep 60 & echo $! > grandchild.pid; wait' & \
+         sleep 60 & echo $! > sibling.pid; \
+         wait";
+    /// Same tree, but every process ignores SIGTERM, so only SIGKILL ends it.
+    const GROUP_CMD_IGNORE_TERM: &str = "trap '' TERM; echo $$ > leader.pid; \
+         sh -c 'trap \"\" TERM; echo $$ > child.pid; sleep 60 & echo $! > grandchild.pid; wait' & \
+         sleep 60 & echo $! > sibling.pid; \
+         wait";
+    const PID_FILES: [&str; 4] = ["leader.pid", "child.pid", "grandchild.pid", "sibling.pid"];
+
+    fn params(dir: &Path, command: &str) -> BashToolParams {
+        BashToolParams {
+            command: command.to_string(),
+            timeout: Some(90),
+            working_dir: Some(dir.to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn read_pids(dir: &Path) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = PID_FILES
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == PID_FILES.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn read_pids_named(dir: &Path, files: &[&str]) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = files
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == files.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn assert_all_dead(pids: &[i32]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive: Vec<i32> = pids.iter().copied().filter(|p| is_alive(*p)).collect();
+            if alive.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "processes survived cancellation: {alive:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_token_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = CancellationToken::new();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let run = tokio::spawn({
+            let token = token.clone();
+            async move { Tool::execute(&tool, p, Some(token)).await }
+        });
+        let pids = read_pids(dir.path()).await;
+        let _cleanup = KillRecorded(pids.clone());
+        token.cancel();
+        let result = run.await.unwrap();
+        assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        drop(fut);
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn aborting_the_task_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let run = tokio::spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = read_pids(dir.path()).await;
+        let _cleanup = KillRecorded(pids.clone());
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_all_dead(&pids).await;
+    }
+
+    #[test]
+    fn dropping_the_runtime_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        rt.spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = rt.block_on(read_pids(dir.path()));
+        let _cleanup = KillRecorded(pids.clone());
+        drop(rt);
+        let check = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        check.block_on(assert_all_dead(&pids));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_group_that_ignores_sigterm() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD_IGNORE_TERM);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        // Sanity: the tree really ignores SIGTERM, so survival would prove
+        // the SIGKILL escalation never ran.
+        unsafe { libc::kill(pids[3], libc::SIGTERM) };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(is_alive(pids[3]), "sleep did not ignore SIGTERM");
+        drop(fut);
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_lets_bash_run_its_term_trap() {
+        // bash must get the SIGTERM grace period, not an immediate SIGKILL,
+        // so its TERM trap runs and writes the marker.
+        //
+        // The trap waits 25 ms before writing, so an immediate SIGKILL (as
+        // `kill_on_drop` would send) lands before the marker. The guard's
+        // SIGKILL escalation is held back by the test until the marker
+        // appears, so the result does not depend on bash being scheduled
+        // within the production 100 ms grace period. The production
+        // escalation is covered by the other tests, in particular
+        // `dropping_the_future_kills_group_that_ignores_sigterm`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "trap 'sleep 0.025; echo done > term.marker' TERM; echo $$ > leader.pid; sleep 60 & echo $! > sibling.pid; wait"
+                .to_string(),
+            timeout: Some(90),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids_named(dir.path(), &["leader.pid", "sibling.pid"]) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        let hold = crate::tools::bash::bash::test_hooks::hold_escalation(pids[0]);
+        drop(fut);
+        let marker = dir.path().join("term.marker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "bash did not run its TERM trap before exiting"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hold.release();
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn error_after_spawn_kills_group() {
+        // An error on one of the `?` paths after spawn returns from
+        // `execute_command` with the guard still armed, so the group is killed.
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::tools::bash::bash::test_hooks::fail_after_spawn_when_released(dir.path());
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            r = &mut fut => panic!("command ended before its PIDs were recorded: {r:?}"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        std::fs::write(dir.path().join(".shai-test-fail-after-spawn"), b"").unwrap();
+        let result = fut.await;
+        assert!(
+            error_text(&result).contains("forced error after spawn"),
+            "{result:?}"
+        );
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn normal_exit_leaves_backgrounded_children_alone() {
+        // Disarm on success: a deliberately backgrounded process must survive.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "sleep 20 >/dev/null 2>&1 & echo $! > bg.pid".to_string(),
+            timeout: Some(30),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let result = Tool::execute(&tool, p, None).await;
+        assert!(result.is_success(), "{result:?}");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("bg.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = KillRecorded(vec![pid]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            is_alive(pid),
+            "backgrounded child was killed on normal exit"
+        );
     }
 }

@@ -1,4 +1,5 @@
 pub mod bash;
+pub mod env_scrub;
 pub mod fetch;
 pub mod frontmatter;
 pub mod fs;
@@ -9,6 +10,9 @@ pub mod prompts;
 pub mod skills;
 pub mod todo;
 pub mod types;
+
+#[cfg(all(test, unix))]
+pub(crate) mod test_proc;
 
 #[cfg(test)]
 mod tests_llm;
