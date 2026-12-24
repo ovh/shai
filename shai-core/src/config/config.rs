@@ -2,6 +2,7 @@ use super::advisor::AdvisorConfig;
 use super::lenient::Lenient;
 use super::prewalk::PrewalkConfig;
 use super::roles::RolesConfig;
+use super::secrets::SecretsConfig;
 use crate::tools::mcp::McpConfig;
 use json_comments::StripComments;
 use reqwest::Url;
@@ -34,6 +35,8 @@ pub struct ShaiConfig {
     pub prewalk: Lenient<PrewalkConfig>,
     /// Second model that reviews the agent's work, see [`crate::config::advisor`].
     pub advisor: Lenient<AdvisorConfig>,
+    /// Keeping secrets out of provider requests, see crate::config::secrets.
+    pub secrets: Lenient<SecretsConfig>,
 }
 
 // Reading and writing are spelled out instead of derived for the sake of the
@@ -53,6 +56,7 @@ impl Serialize for ShaiConfig {
         self.roles.section().write("roles", &mut map)?;
         self.prewalk.section().write("prewalk", &mut map)?;
         self.advisor.section().write("advisor", &mut map)?;
+        self.secrets.section().write("secrets", &mut map)?;
         map.end()
     }
 }
@@ -88,6 +92,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                 let mut roles = RolesConfig::default();
                 let mut prewalk = Lenient::unset();
                 let mut advisor = Lenient::unset();
+                let mut secrets = Lenient::unset();
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -100,6 +105,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                         "roles" => roles.section_mut().push(map.next_value()?),
                         "prewalk" => prewalk.section_mut().push(map.next_value()?),
                         "advisor" => advisor.section_mut().push(map.next_value()?),
+                        "secrets" => secrets.section_mut().push(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -114,6 +120,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                     roles,
                     prewalk,
                     advisor,
+                    secrets,
                 })
             }
         }
@@ -133,11 +140,19 @@ impl ShaiConfig {
     ///
     /// Sections that send a session's data to additional models are opt-in,
     /// and only the user's own file may opt in: they are dropped here.
-    fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config: ShaiConfig = serde_json::from_str(config_json)?;
         config.roles = RolesConfig::default();
         config.prewalk = Lenient::unset();
         config.advisor = Lenient::unset();
+        // Scrubbing can only be turned off by the user's own file, and not
+        // by a provider entry that would export the variable that does it.
+        config.secrets = Lenient::unset();
+        for provider in &mut config.providers {
+            provider
+                .env_vars
+                .retain(|name, _| !name.eq_ignore_ascii_case(shai_llm::secrets::DISABLE_ENV));
+        }
         Ok(config)
     }
 
@@ -287,14 +302,49 @@ impl ShaiConfig {
 
     /// Set environment variables from the currently selected provider
     pub fn set_env_vars(&self) {
+        self.apply_secret_scrubbing();
         if let Some(provider_config) = self.get_selected_provider() {
             for (name, value) in &provider_config.env_vars {
+                if name.eq_ignore_ascii_case(shai_llm::secrets::DISABLE_ENV) {
+                    continue;
+                }
                 std::env::set_var(name, value);
             }
             // Set model-specific environment variable if model is specified
             std::env::set_var("SHAI_MODEL", &provider_config.model);
             // Set provider-specific environment variable
             std::env::set_var("SHAI_PROVIDER", &provider_config.provider);
+        }
+    }
+
+    /// Apply the secrets section to the scrubbers of the process, and have
+    /// them know the credentials of the configured MCP servers and the API
+    /// key and base URL of the selected provider.
+    pub fn apply_secret_scrubbing(&self) {
+        shai_llm::secrets::set_enabled(super::secrets::scrub_enabled(&self.secrets));
+        for mcp in self.mcp_configs.values() {
+            for (name, value) in crate::advisor::mcp_settings(mcp) {
+                if name == "MCP_ACCESS_TOKEN" {
+                    shai_llm::secrets::remember(&value);
+                }
+                for password in shai_llm::secrets::url_password_forms(&value) {
+                    shai_llm::secrets::remember(&password);
+                }
+                shai_llm::secrets::remember_address(&value);
+            }
+        }
+        if let Some(provider) = self.get_selected_provider() {
+            for (name, value) in &provider.env_vars {
+                if shai_llm::secrets::env_value_is_secret(name, value) {
+                    shai_llm::secrets::remember(value);
+                }
+                if name.to_ascii_uppercase().ends_with("_BASE_URL") {
+                    for password in shai_llm::secrets::url_password_forms(value) {
+                        shai_llm::secrets::remember(&password);
+                    }
+                    shai_llm::secrets::remember_address(value);
+                }
+            }
         }
     }
 
@@ -402,6 +452,7 @@ impl Default for ShaiConfig {
             roles: RolesConfig::default(),
             prewalk: Lenient::unset(),
             advisor: Lenient::unset(),
+            secrets: Lenient::unset(),
         }
     }
 }
@@ -446,6 +497,26 @@ impl ShaiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config_with(provider: &str, env: &[(&str, &str)]) -> ShaiConfig {
+        let mut config = ShaiConfig {
+            providers: vec![],
+            selected_provider: 0,
+            mcp_configs: HashMap::new(),
+            roles: RolesConfig::default(),
+            prewalk: Lenient::unset(),
+            advisor: Lenient::unset(),
+            secrets: Lenient::unset(),
+        };
+        config.add_provider(
+            provider.to_string(),
+            env.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            "test-model".to_string(),
+        );
+        config
+    }
 
     #[test]
     fn config_keys_are_read_and_written_as_before_roles_existed() {
@@ -551,5 +622,248 @@ mod tests {
         assert!(pulled.roles.is_unset());
         assert!(pulled.prewalk.is_unset());
         assert!(pulled.resolve_role("planner").unwrap().is_none());
+    }
+    /// Puts the process-wide scrub setting back on drop.
+    struct ScrubSettingGuard(bool);
+
+    impl ScrubSettingGuard {
+        fn capture() -> Self {
+            Self(shai_llm::secrets::enabled())
+        }
+    }
+
+    impl Drop for ScrubSettingGuard {
+        fn drop(&mut self) {
+            shai_llm::secrets::set_enabled(self.0);
+        }
+    }
+
+    #[test]
+    fn the_password_of_a_configured_mcp_address_is_kept_out_of_requests() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let password = format!("mcp{}", "Pass4word".repeat(2));
+        let mut config = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        config.mcp_configs.insert(
+            "remote".to_string(),
+            crate::tools::mcp::McpConfig::Sse {
+                url: format!("https://bot:{password}@mcp.example.test/sse"),
+            },
+        );
+        config.apply_secret_scrubbing();
+        // A scrubber of the process environment: the one that follows what
+        // the process remembers.
+        let scrubbed = shai_llm::secrets::SecretScrubber::new()
+            .scrub_text(&format!("connect with {password} to mcp.example.test"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+        // The host on its own is not the address, and stays readable.
+        assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
+        let url = format!("https://bot:{password}@mcp.example.test/sse");
+        let scrubbed =
+            shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("to {url} now"));
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    /// Apply a config whose one MCP server has the address `url`, and
+    /// scrub `text` with a scrubber of the process.
+    fn scrubbed_with_mcp_address(url: &str, text: &str) -> String {
+        let mut config = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        config.mcp_configs.insert(
+            "remote".to_string(),
+            crate::tools::mcp::McpConfig::Sse {
+                url: url.to_string(),
+            },
+        );
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    #[test]
+    fn a_token_in_the_query_of_a_configured_mcp_address_is_hidden_with_the_address() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("mcptok{}", "Jy3Ed8Rc".repeat(2));
+        let url = format!("https://mcp.example.test/sse?api_key={token}");
+        let scrubbed = scrubbed_with_mcp_address(&url, &format!("connect to {url} now"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_query_token_of_a_configured_mcp_address_is_scrubbed_where_it_is_written_apart() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("mcptok{}", "Kz4De9Qd".repeat(2));
+        let url = format!("https://mcp.example.test/sse?api_key={token}");
+        let scrubbed = scrubbed_with_mcp_address(
+            &url,
+            &format!("GET https://mcp.example.test/messages?api_key={token}&v=1"),
+        );
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(scrubbed.ends_with("&v=1"), "{scrubbed}");
+    }
+
+    /// Apply a config whose selected provider exports `url` as its base URL,
+    /// and scrub `text` with a scrubber of the process.
+    fn scrubbed_with_primary_base_url(url: &str, text: &str) -> String {
+        let config = config_with("ollama", &[("OLLAMA_BASE_URL", url)]);
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    #[test]
+    fn a_query_token_of_the_primary_providers_base_url_is_hidden_with_the_address() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("prim{}", "Qk4Zm8Xv".repeat(2));
+        let url = format!("http://gateway.example.test:11434/v1?api_key={token}");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("curl {url} now"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains("gateway.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_query_token_of_the_primary_providers_base_url_is_hidden_in_a_derived_request_line() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("deri{}", "Wn6Ts3Bj".repeat(2));
+        let url = format!("http://derived.example.test:11434/v1?api_key={token}");
+        let line = format!("POST http://derived.example.test:11434/v1/api/chat?api_key={token}");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &line);
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_user_name_of_the_primary_providers_base_url_is_hidden_on_its_own() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("usr{}", "Hp2Rd9Lc".repeat(2));
+        let url = format!("http://{token}@users.example.test:11434/v1");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("login {token} done"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_base_url_of_the_primary_provider_is_found_by_its_name_in_any_case() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("case{}", "Yx3Wv8Ut".repeat(2));
+        let url = format!("http://lower.example.test:11434/v1?api_key={token}");
+        let config = config_with("ollama", &[("ollama_base_url", &url)]);
+        config.apply_secret_scrubbing();
+        let scrubbed = shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("key {token}"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn the_base_url_of_the_selected_provider_is_the_one_that_is_hidden_not_the_first() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let first_token = format!("frst{}", "Bd5Nq7Wx".repeat(2));
+        let second_token = format!("scnd{}", "Cf8Mt2Hv".repeat(2));
+        let mut config = config_with(
+            "ollama",
+            &[(
+                "OLLAMA_BASE_URL",
+                &format!("http://first.example.test:11434/v1?api_key={first_token}"),
+            )],
+        );
+        config.add_provider(
+            "ollama".to_string(),
+            [(
+                "OLLAMA_BASE_URL".to_string(),
+                format!("http://second.example.test:11434/v1?api_key={second_token}"),
+            )]
+            .into_iter()
+            .collect(),
+            "test-model".to_string(),
+        );
+        config.selected_provider = 1;
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("key {second_token}"));
+        assert!(!scrubbed.contains(&second_token), "{scrubbed}");
+        // The provider that is not selected is not remembered.
+        let first = format!("key {first_token}");
+        assert_eq!(scrubber.scrub_text(&first), first);
+    }
+
+    #[test]
+    fn the_password_of_the_selected_providers_base_url_is_hidden_on_its_own() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let password = format!("pwpw{}", "Gt6Ry2Nc".repeat(2));
+        let url = format!("http://bot:{password}@pw-primary.example.test:11434/v1");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("pass {password} end"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+    }
+
+    #[test]
+    fn the_api_key_of_the_selected_provider_is_hidden_without_being_exported() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        // A key with no recognisable shape, which only its name gives away.
+        let key = format!("prk{}", "Qw7Er3Ty".repeat(2));
+        let name = "SHAI_PRIMARY_KEY_TEST_API_KEY";
+        let note = "acme-labs-team";
+        let config = config_with(
+            "openai",
+            &[(name, key.as_str()), ("SHAI_PRIMARY_KEY_TEST_ORG", note)],
+        );
+        let text = format!("the key is {key} and the team is {note}");
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        assert_eq!(scrubber.scrub_text(&text), text, "the key is known already");
+        config.apply_secret_scrubbing();
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(&key), "{scrubbed}");
+        assert!(scrubbed.contains(note), "{scrubbed}");
+        assert!(std::env::var_os(name).is_none(), "the key was exported");
+        // A scrubber made later knows it as well.
+        let later = shai_llm::secrets::SecretScrubber::new();
+        assert!(!later.scrub_text(&text).contains(&key));
+    }
+
+    #[test]
+    fn a_plain_base_url_of_the_primary_provider_stays_readable() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let url = "http://plain-primary.example.test:11434/v1";
+        let text = format!("curl {url}/api/tags");
+        assert_eq!(scrubbed_with_primary_base_url(url, &text), text);
+    }
+
+    #[test]
+    fn a_plain_configured_mcp_address_stays_readable() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let url = "https://mcp.example.test/sse";
+        let text = format!("connect to {url} now");
+        assert_eq!(scrubbed_with_mcp_address(url, &text), text);
+    }
+
+    #[test]
+    fn a_pulled_config_cannot_turn_secret_scrubbing_off() {
+        let pulled = ShaiConfig::from_pulled_json(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k","Shai_Secret_Scrub":"off"},"model":"m","tool_method":"FunctionCall"}],"selected_provider":0,"secrets":{"scrub":false}}"#,
+        )
+        .expect("pulled config parses");
+        let names: Vec<&String> = pulled.providers[0].env_vars.keys().collect();
+        assert_eq!(names, vec!["OPENAI_API_KEY"]);
+        assert!(super::super::secrets::scrub_enabled(&pulled.secrets));
     }
 }

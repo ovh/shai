@@ -814,6 +814,7 @@ mod tests {
             roles: RolesConfig::from_pairs(roles.iter().copied()),
             prewalk: Default::default(),
             advisor: Default::default(),
+            secrets: Default::default(),
         }
     }
 

@@ -8,6 +8,7 @@ use super::providers::{
     openai::OpenAIProvider, openai_compatible::OpenAICompatibleProvider,
     openrouter::OpenRouterProvider, ovhcloud::OvhCloudProvider,
 };
+use super::secrets::SecretScrubber;
 use openai_dive::v1::resources::chat::ChatCompletionParametersBuilder;
 use openai_dive::v1::resources::{
     chat::{ChatCompletionParameters, ChatCompletionResponse, ChatMessage, ChatMessageContent},
@@ -23,6 +24,38 @@ static THINK_REGEX: LazyLock<Regex> =
 #[derive(Debug)]
 pub struct LlmClient {
     provider: Box<dyn LlmProvider>,
+    /// Keeps secrets out of this client's requests. Every client has its own,
+    /// so the placeholders it hands out mean nothing to another client.
+    scrubber: std::sync::Arc<SecretScrubber>,
+}
+
+/// A scrubber for a client built from explicit credentials: it treats each
+/// key as a secret, and the password of each address, so that a key without
+/// a recognizable shape is still kept out of requests. An address with any
+/// user name or password, a query, a fragment or a token-like path segment
+/// is hidden whole; a plain host and path stays readable.
+fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretScrubber> {
+    let scrubber = SecretScrubber::new();
+    for key in keys {
+        scrubber.remember(key);
+        // The other clients of the process send through scrubbers of their own:
+        // the key is known to all of them, as the address is.
+        super::secrets::remember(key);
+    }
+    for address in addresses {
+        for password in super::secrets::url_password_forms(address) {
+            scrubber.remember(&password);
+            super::secrets::remember(&password);
+        }
+        // The address whole when it has to be, and the user name and
+        // secret query values in it.
+        super::secrets::remember_address_in(&scrubber, address);
+        // The clients built from the environment, the advisor and the role
+        // clients send through scrubbers of their own: the address is known
+        // to all of them, as the API key is.
+        super::secrets::remember_address(address);
+    }
+    std::sync::Arc::new(scrubber)
 }
 
 /// Provider Factory related method
@@ -32,6 +65,7 @@ impl LlmClient {
     pub fn from_env_openai() -> Option<Self> {
         OpenAIProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -40,6 +74,7 @@ impl LlmClient {
     pub fn from_env_anthropic() -> Option<Self> {
         AnthropicProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -48,6 +83,7 @@ impl LlmClient {
     pub fn from_env_ollama() -> Option<Self> {
         OllamaProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -56,6 +92,7 @@ impl LlmClient {
     pub fn from_env_openrouter() -> Option<Self> {
         OpenRouterProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -64,6 +101,7 @@ impl LlmClient {
     pub fn from_env_openai_compatible() -> Option<Self> {
         OpenAICompatibleProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -72,6 +110,7 @@ impl LlmClient {
     pub fn from_env_ovhcloud() -> Option<Self> {
         OvhCloudProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -80,41 +119,48 @@ impl LlmClient {
     pub fn from_env_mistral() -> Option<Self> {
         MistralProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         })
     }
 
     pub fn openai(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(OpenAIProvider::new(api_key)),
         }
     }
 
     pub fn compatible(api_key: String, base_url: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[&base_url]),
             provider: Box::new(OpenAICompatibleProvider::new(api_key, base_url)),
         }
     }
 
     pub fn openrouter(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(OpenRouterProvider::new(api_key)),
         }
     }
 
     pub fn ovhcloud(api_key: String, base_url: Option<String>) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[base_url.as_deref().unwrap_or("")]),
             provider: Box::new(OvhCloudProvider::new(api_key, base_url)),
         }
     }
 
     pub fn anthropic(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(AnthropicProvider::new(api_key)),
         }
     }
 
     pub fn ollama(base_url: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[], &[&base_url]),
             provider: Box::new(OllamaProvider::new(Some(base_url))),
         }
     }
@@ -122,12 +168,14 @@ impl LlmClient {
     /// Ollama with an optional API key, sent as a Bearer token.
     pub fn ollama_with_key(base_url: String, api_key: Option<String>) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[api_key.as_deref().unwrap_or("")], &[&base_url]),
             provider: Box::new(OllamaProvider::with_api_key(Some(base_url), api_key)),
         }
     }
 
     pub fn mistral(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(MistralProvider::new(api_key)),
         }
     }
@@ -137,7 +185,25 @@ impl LlmClient {
     /// For providers that live outside this crate, and for tests that script
     /// a provider in-process instead of talking to a server.
     pub fn from_provider(provider: Box<dyn LlmProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            scrubber: std::sync::Arc::default(),
+        }
+    }
+
+    /// Use `scrubber` instead of the one every client is created with to keep
+    /// secrets out of this client's requests. The credentials given to the
+    /// constructor are remembered by the new scrubber as well, so replacing
+    /// it never lets them through.
+    pub fn with_secret_scrubber(mut self, scrubber: std::sync::Arc<SecretScrubber>) -> Self {
+        self.scrubber.copy_remembered_into(&scrubber);
+        self.scrubber = scrubber;
+        self
+    }
+
+    /// The scrubber this client's requests go through.
+    pub fn secret_scrubber(&self) -> &SecretScrubber {
+        &self.scrubber
     }
 
     /// Get all available LLM clients from environment variables
@@ -365,6 +431,11 @@ impl ProviderSettings {
     }
 
     fn into_client(self) -> LlmClient {
+        // A key from the config need not be in the environment: make sure
+        // it is still kept out of what the client sends.
+        if let Some(key) = self.api_key() {
+            crate::secrets::remember(key);
+        }
         match self {
             Self::OpenAi { api_key } => LlmClient::openai(api_key),
             Self::Anthropic { api_key } => LlmClient::anthropic(api_key),
@@ -375,6 +446,19 @@ impl ProviderSettings {
             Self::OpenAiCompatible { api_key, base_url } => {
                 LlmClient::compatible(api_key, base_url)
             }
+        }
+    }
+
+    /// The credential of these settings, if they carry one.
+    fn api_key(&self) -> Option<&str> {
+        match self {
+            Self::OpenAi { api_key }
+            | Self::Anthropic { api_key }
+            | Self::Mistral { api_key }
+            | Self::OvhCloud { api_key, .. }
+            | Self::OpenRouter { api_key }
+            | Self::OpenAiCompatible { api_key, .. } => Some(api_key),
+            Self::Ollama { api_key, .. } => api_key.as_deref(),
         }
     }
 
@@ -555,14 +639,20 @@ impl LlmClient {
         &self,
         request: ChatCompletionParameters,
     ) -> Result<ChatCompletionResponse, LlmError> {
-        let request = request.fix_mistral_alternating();
+        let mut request = request.fix_mistral_alternating();
+        let scrubber = self.secret_scrubber();
+        let given = scrubber.scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
 
         for attempt in 0..=max_retries {
             match self.provider.chat(request.clone()).await {
-                Ok(response) => return Ok(response.extract_think_content()),
+                Ok(response) => {
+                    let mut response = response.extract_think_content();
+                    scrubber.restore_response(&mut response, &given);
+                    return Ok(response);
+                }
                 Err(error) => {
                     crate::logging::log_llm_error(&request, &error, self.provider_name());
 
@@ -593,7 +683,10 @@ impl LlmClient {
         &self,
         request: ChatCompletionParameters,
     ) -> Result<LlmStream, LlmError> {
-        let request = request.fix_mistral_alternating();
+        // Streamed answers are passed on as they come: placeholders the model
+        // repeats in them are not put back.
+        let mut request = request.fix_mistral_alternating();
+        let _ = self.secret_scrubber().scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
