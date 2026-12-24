@@ -264,6 +264,12 @@ impl Advisor {
         included
     }
 
+    /// Whether `value` is kept out of what the advisor is sent.
+    #[cfg(test)]
+    pub(crate) fn hides_for_test(&self, value: &str) -> bool {
+        self.reviewer.redactor.redact(value) != value
+    }
+
     /// `<provider>/<model>` of the advisor model, for notices.
     pub fn label(&self) -> String {
         format!(

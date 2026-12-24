@@ -89,6 +89,16 @@ impl FileEventLogger {
             AgentEvent::ModelSwitched { provider, model } => {
                 format!("ModelSwitched: {}/{}", provider, model)
             }
+            AgentEvent::SessionModelChanged {
+                provider, model, ..
+            } => {
+                use crate::config::model_switch::redact;
+                format!(
+                    "SessionModelChanged: {}/{}",
+                    redact(provider),
+                    redact(model)
+                )
+            }
             AgentEvent::AdvisorNote { severity, note } => {
                 format!("AdvisorNote: {} - {}", severity, note)
             }

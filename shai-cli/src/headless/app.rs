@@ -73,6 +73,9 @@ impl AppHeadless {
             AgentBuilder::create(Some(agent_name))
                 .await
                 .map_err(|e| format!("Failed to create agent: {}", e))?
+                .with_config_display_secrets(
+                    shai_core::config::config::ShaiConfig::load().ok().as_ref(),
+                )
                 .with_traces(initial_trace)
                 .sudo()
                 .build()
@@ -120,12 +123,14 @@ impl AppHeadless {
 
                 AgentBuilder::with_brain(brain)
                     .tools(toolbox)
+                    .with_config_display_secrets(Some(&config))
                     .with_traces(initial_trace)
                     .sudo()
                     .build()
             } else {
                 // Use default agent, on the model built above
                 AgentBuilder::default_with_llm(Arc::new(llm_client), model)
+                    .with_config_display_secrets(Some(&config))
                     .with_traces(initial_trace)
                     .sudo()
                     .build()

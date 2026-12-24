@@ -11,6 +11,7 @@ pub mod input;
 pub mod key_handler;
 pub mod mcp_manager;
 pub mod modal;
+pub mod model_picker;
 pub mod perm;
 pub mod perm_alt_screen;
 pub mod perm_manager;

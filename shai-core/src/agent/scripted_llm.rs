@@ -47,6 +47,8 @@ pub(crate) enum Reply {
     Fail(&'static str),
     /// No answer at all: the request stays pending until it is dropped.
     Hold,
+    /// The message, once the test signals the tokio::sync::Notify.
+    After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
 }
 
 impl From<ChatMessage> for Reply {
@@ -148,6 +150,10 @@ impl LlmProvider for ScriptedProvider {
                 return Err(Box::new(APIError::InvalidRequestError(reason.to_string())));
             }
             Some(Reply::Hold) => std::future::pending().await,
+            Some(Reply::After(go, message)) => {
+                go.notified().await;
+                *message
+            }
             None => text("(script exhausted)"),
         };
         Ok(ChatCompletionResponse {

@@ -209,6 +209,40 @@ impl SessionOptions {
             .is_some_and(|prewalk| !prewalk.is_spent())
     }
 
+    #[cfg(test)]
+    pub(crate) fn prewalk(&self) -> Option<&Prewalk> {
+        self.prewalk.as_ref()
+    }
+
+    /// Let go of a prewalk handoff the agent gave up because the user
+    /// switched the session model with /model.
+    pub fn forget_cancelled_prewalk(&mut self) {
+        if self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.is_spent() && !prewalk.has_switched())
+        {
+            self.prewalk = None;
+            self.announced = None;
+        }
+    }
+
+    /// Give up a prewalk handoff still to come that this session holds,
+    /// because the user switched the session model with /model.
+    pub fn cancel_pending_prewalk(&mut self) -> bool {
+        let cancelled = self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.cancel());
+        if cancelled {
+            self.prewalk = None;
+            self.announced = None;
+        } else {
+            self.forget_cancelled_prewalk();
+        }
+        cancelled
+    }
+
     /// Start the prewalk trigger over, keeping the one-shot latch.
     ///
     /// Call this before starting the agent that will load a restored
@@ -1377,5 +1411,25 @@ mod tests {
         // The write ran, but there is still no todo list in this conversation.
         assert!(!options.prewalk.as_ref().unwrap().trigger_is_due());
         assert!(!options.prewalk.as_ref().unwrap().is_spent());
+    }
+    #[tokio::test]
+    async fn a_switch_lets_go_of_a_handoff_that_was_taken_but_failed_to_switch() {
+        let cfg = config(Some(URL_A), "");
+        let mut options = SessionOptions::resolve_from(Some("cheap"), false, Ok(&cfg)).unwrap();
+        let handoff = options.prewalk.clone().expect("a handoff to come");
+        test_support::hand_off(&handoff, false).await;
+        assert!(handoff.is_spent() && !handoff.has_switched());
+
+        assert!(!options.cancel_pending_prewalk());
+        assert!(options.prewalk().is_none(), "the spent handoff is let go");
+
+        let mut next = agent(&[]);
+        let notice = options.arm_prewalk(&mut next);
+        assert!(
+            !notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already tried")),
+            "{notice:?}"
+        );
     }
 }

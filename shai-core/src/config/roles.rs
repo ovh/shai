@@ -271,7 +271,7 @@ impl RolesConfig {
     /// string value. Empty when the section is missing or cannot be used.
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .checked_entries()
+            .checked_entries(&[])
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, value)| value.is_string())
@@ -287,7 +287,10 @@ impl RolesConfig {
     /// One bad key condemns the whole section. A key that differs from a valid
     /// name by case or a stray space would otherwise never match, and the
     /// feature behind it would be off while its owner believes it is on.
-    fn checked_entries(&self) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
+    fn checked_entries(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
         let text = match self.0.text() {
             Ok(None) => return Ok(Vec::new()),
             Ok(Some(text)) => text,
@@ -296,7 +299,9 @@ impl RolesConfig {
         let entries = parse_entries(text)?;
         for (index, (name, _)) in entries.iter().enumerate() {
             if !is_role_name(name) {
-                return Err(RoleError::InvalidRoleKey { key: echo(name) });
+                return Err(RoleError::InvalidRoleKey {
+                    key: echo(&crate::config::model_switch::redact_with(name, known)),
+                });
             }
             if entries[..index].iter().any(|(earlier, _)| earlier == name) {
                 return Err(RoleError::DuplicateRole { role: name.clone() });
@@ -306,9 +311,9 @@ impl RolesConfig {
     }
 
     /// The reference configured for `role`, if any.
-    fn reference(&self, role: &str) -> Result<Option<String>, RoleError> {
+    fn reference(&self, role: &str, known: &[String]) -> Result<Option<String>, RoleError> {
         validate_role_name(role)?;
-        let entries = self.checked_entries()?;
+        let entries = self.checked_entries(known)?;
         match entries.into_iter().find(|(name, _)| name == role) {
             None => Ok(None),
             Some((_, serde_json::Value::String(reference))) => Ok(Some(reference)),
@@ -523,6 +528,14 @@ impl fmt::Debug for BoundModel {
     }
 }
 
+impl ResolvedModel {
+    /// Credential-like values of the provider entry this model resolved to.
+    /// Never shown; used so an advisor keeps them out of what it is sent.
+    pub(crate) fn credential_values(&self) -> Vec<(String, String)> {
+        crate::config::model_switch::credential_values(&self.provider)
+    }
+}
+
 /// Where a reference came from, which decides how errors describe it.
 enum Origin<'a> {
     /// The value of a role in the config file: named, never quoted.
@@ -615,7 +628,8 @@ impl ShaiConfig {
     /// treat as "the feature is off". A role that is configured but cannot be
     /// resolved is an error, never a fallback.
     pub fn resolve_role(&self, role: &str) -> Result<Option<ResolvedModel>, RoleError> {
-        match self.roles.reference(role)? {
+        let known = crate::config::model_switch::provider_secret_values(Some(self));
+        match self.roles.reference(role, &known)? {
             Some(reference) => self.resolve(&reference, Origin::Role(role)).map(Some),
             None => Ok(None),
         }

@@ -240,6 +240,10 @@ impl Brain for CoderBrain {
     fn takes_advisor_notes(&self) -> bool {
         true
     }
+
+    fn current_model(&self) -> Option<(Arc<LlmClient>, String)> {
+        Some((self.llm.clone(), self.model.clone()))
+    }
 }
 
 /// Coder agent factory — returns AgentCore directly so callers can configure working_dir.

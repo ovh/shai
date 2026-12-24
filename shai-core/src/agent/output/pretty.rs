@@ -153,7 +153,8 @@ impl PrettyFormatter {
             }
             AgentEvent::ModelSwitched { .. }
             | AgentEvent::AdvisorNote { .. }
-            | AgentEvent::AdvisorFailed { .. } => {
+            | AgentEvent::AdvisorFailed { .. }
+            | AgentEvent::SessionModelChanged { .. } => {
                 // One-line notices, rendered by each front-end (see `notice_text`)
                 None
             }

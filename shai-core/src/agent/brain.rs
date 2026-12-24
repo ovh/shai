@@ -141,4 +141,10 @@ pub trait Brain: Send + Sync {
     fn takes_advisor_notes(&self) -> bool {
         false
     }
+
+    /// The client and model this brain sends its requests with, if it has
+    /// one.
+    fn current_model(&self) -> Option<(Arc<LlmClient>, String)> {
+        None
+    }
 }

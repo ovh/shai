@@ -57,6 +57,25 @@ impl AdvisorSession {
             note: None,
         }
     }
+
+    /// Also keep `secrets` out of what the advisor is sent, for credentials
+    /// of a provider the session switched to after the advisor was attached.
+    pub(crate) fn include_secrets(&mut self, secrets: &[(String, String)]) {
+        if secrets.is_empty() {
+            return;
+        }
+        self.advisor = self.advisor.include_settings(
+            secrets
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+    }
+
+    /// Whether the attached advisor keeps `value` out of what it is sent.
+    #[cfg(test)]
+    pub(crate) fn hides_for_test(&self, value: &str) -> bool {
+        self.advisor.hides_for_test(value)
+    }
 }
 
 impl AgentCore {
