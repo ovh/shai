@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use openai_dive::v1::resources::chat::{
     ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
 };
+use openai_dive::v1::resources::shared::ReasoningEffort;
 use shai_llm::client::LlmClient;
 use shai_llm::tool::LlmToolCall;
 use tracing::debug;
@@ -23,6 +24,8 @@ pub struct CoderBrain {
     pub system_prompt_template: String,
     pub temperature: f32,
     pub cached_prompt: Option<String>,
+    /// Sent as `reasoning_effort` on every request when set.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl CoderBrain {
@@ -34,6 +37,7 @@ impl CoderBrain {
             system_prompt_template: "{{CODER_BASE_PROMPT}}".to_string(),
             temperature: 0.0,
             cached_prompt: None,
+            reasoning_effort: None,
         }
     }
 
@@ -50,7 +54,14 @@ impl CoderBrain {
             system_prompt_template,
             temperature,
             cached_prompt: None,
+            reasoning_effort: None,
         }
+    }
+
+    /// Ask the model for this reasoning effort (`None`: do not ask).
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 }
 
@@ -67,6 +78,13 @@ impl Brain for CoderBrain {
         if context.max_trace_chars > 0 {
             let metadata = context.tool_call_metadata.read().await.clone();
             compact_trace_if_needed(&mut trace, context.max_trace_chars, &metadata);
+        }
+
+        // Show the advisor's note, if there is one, for this step only. It is
+        // added to this request's copy of the conversation, never to the
+        // stored trace.
+        if let Some(note) = &context.advisor_note {
+            crate::advisor::attach_note(&mut trace, note);
         }
 
         // Render the user's system prompt template (cached after first call)
@@ -156,12 +174,13 @@ impl Brain for CoderBrain {
 
         // get next step with custom temperature
         debug!(target: "brain::coder", temperature = context.temperature, "temperature");
-        let request = ChatCompletionParametersBuilder::default()
+        let mut request = ChatCompletionParametersBuilder::default()
             .model(&self.model)
             .messages(trace)
             .temperature(context.temperature)
             .build()
             .map_err(|e| AgentError::LlmError(e.to_string()))?;
+        request.reasoning_effort = self.reasoning_effort.clone();
 
         let brain_decision = self
             .llm
@@ -215,6 +234,27 @@ impl Brain for CoderBrain {
             }
             None => ThinkerDecision::agent_continue(message),
         })
+    }
+
+    fn switch_model(&mut self, llm: Arc<LlmClient>, model: String) -> bool {
+        debug!(target: "brain::coder", provider = ?llm.provider_name(), model = ?model, "switching model");
+        // The prompt template and its cached rendering do not depend on the
+        // model, so the conversation continues exactly where it was.
+        self.llm = llm;
+        self.model = model;
+        true
+    }
+
+    fn can_switch_model(&self) -> bool {
+        true
+    }
+
+    fn takes_advisor_notes(&self) -> bool {
+        true
+    }
+
+    fn current_model(&self) -> Option<(Arc<LlmClient>, String)> {
+        Some((self.llm.clone(), self.model.clone()))
     }
 }
 

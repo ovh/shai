@@ -151,6 +151,13 @@ impl PrettyFormatter {
                 // Todo updates are displayed in the sidebar, not in the main output
                 None
             }
+            AgentEvent::ModelSwitched { .. }
+            | AgentEvent::AdvisorNote { .. }
+            | AgentEvent::AdvisorFailed { .. }
+            | AgentEvent::SubagentsNotice { .. } => {
+                // One-line notices, rendered by each front-end (see `notice_text`)
+                None
+            }
         }
         .map(|s| format!("\n{}", s))
     }
@@ -256,7 +263,11 @@ impl PrettyFormatter {
     /// Format tool result
     fn format_tool_result(&self, call: &ToolCall, result: &ToolResult) -> String {
         let tool_name = Self::capitalize_first(&call.tool_name);
-        let context = Self::extract_primary_param(&call.parameters, &call.tool_name);
+        let context = if call.tool_name == crate::tools::task::TASK_TOOL_NAME {
+            Some(("agent".to_string(), Self::task_context(call, result)))
+        } else {
+            Self::extract_primary_param(&call.parameters, &call.tool_name)
+        };
 
         let color = if matches!(result, ToolResult::Success { .. }) {
             "\x1b[32m"
@@ -431,6 +442,40 @@ impl PrettyFormatter {
     }
 
     /// Extract the most relevant parameter for display context
+    /// `<agent> - <provider>/<model>` for a `task` call, plus the task id
+    /// when it runs in the background. The model comes from the result, so
+    /// it is the one the subagent really ran on.
+    fn task_context(call: &ToolCall, result: &ToolResult) -> String {
+        use crate::tools::task::catalog::notice_safe;
+        let agent = call
+            .parameters
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(crate::tools::task::DEFAULT_AGENT);
+        let mut context = notice_safe(agent);
+        let metadata = match result {
+            ToolResult::Success { metadata, .. } | ToolResult::Error { metadata, .. } => {
+                metadata.as_ref()
+            }
+            ToolResult::Denied => None,
+        };
+        let text = |key: &str| {
+            metadata
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .map(notice_safe)
+        };
+        if let Some(model) = text("model") {
+            context.push_str(&format!(" \u{b7} {model}"));
+        }
+        if let Some(id) = text("task_id") {
+            context.push_str(&format!(" (background {id})"));
+        }
+        context
+    }
+
     pub fn extract_primary_param(
         args: &serde_json::Value,
         tool_name: &str,
@@ -623,5 +668,67 @@ mod tests {
         let formatter = PrettyFormatter::new();
         let out = formatter.format_tool_running(&bash_call());
         assert!(out.contains("sleep 5"));
+    }
+
+    #[test]
+    fn task_results_name_the_agent_and_the_model_it_ran_on() {
+        let formatter = PrettyFormatter::new();
+        let call = ToolCall {
+            tool_call_id: "1".to_string(),
+            tool_name: "task".to_string(),
+            parameters: serde_json::json!({"agent": "scout", "task": "look"}),
+        };
+        let metadata = std::collections::HashMap::from([(
+            "model".to_string(),
+            serde_json::json!("openrouter/openai/gpt-4o-mini"),
+        )]);
+        let ok = ToolResult::success_with_metadata(
+            "[subagent scout]\n\nreport".into(),
+            metadata.clone(),
+        );
+        let out = formatter.format_tool_result(&call, &ok);
+        assert!(
+            out.contains("Task\x1b[0m scout \u{b7} openrouter/openai/gpt-4o-mini"),
+            "{out:?}"
+        );
+
+        let failed = ToolResult::error_with_metadata("model error".into(), metadata.clone());
+        let out = formatter.format_tool_result(&call, &failed);
+        assert!(
+            out.contains("scout \u{b7} openrouter/openai/gpt-4o-mini"),
+            "{out:?}"
+        );
+
+        let mut background = metadata;
+        background.insert("task_id".to_string(), serde_json::json!("bg-2"));
+        let started = ToolResult::success_with_metadata("started".into(), background);
+        let default_agent = ToolCall {
+            parameters: serde_json::json!({"task": "look", "background": true}),
+            ..call
+        };
+        let out = formatter.format_tool_result(&default_agent, &started);
+        assert!(
+            out.contains("task \u{b7} openrouter/openai/gpt-4o-mini (background bg-2)"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn task_context_is_cleaned() {
+        let formatter = PrettyFormatter::new();
+        let call = ToolCall {
+            tool_call_id: "1".to_string(),
+            tool_name: "task".to_string(),
+            parameters: serde_json::json!({"agent": "a\u{1b}[2K\u{202E}b", "task": "t"}),
+        };
+        let metadata = std::collections::HashMap::from([(
+            "model".to_string(),
+            serde_json::json!("p/m\r\u{2028}x"),
+        )]);
+        let out = formatter.format_tool_result(
+            &call,
+            &ToolResult::success_with_metadata("r".into(), metadata),
+        );
+        assert!(out.contains("Task\x1b[0m a[2Kb \u{b7} p/mx"), "{out:?}");
     }
 }

@@ -45,7 +45,9 @@ impl ToolDescription for WrappedMcpTool {
     }
 
     fn group(&self) -> Option<&str> {
-        Some(&self.mcp_name)
+        // The name of an MCP server is chosen in a config file. It must not
+        // let the server's tools pass for the ones compiled into shai.
+        (self.mcp_name != crate::tools::BUILTIN_TOOL_GROUP).then_some(self.mcp_name.as_str())
     }
 }
 
@@ -53,6 +55,10 @@ impl ToolDescription for WrappedMcpTool {
 impl AnyTool for WrappedMcpTool {
     fn capabilities(&self) -> &[ToolCapability] {
         &[ToolCapability::Network]
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 
     async fn execute_json(

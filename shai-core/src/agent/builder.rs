@@ -1,5 +1,6 @@
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use shai_llm::LlmClient;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -34,6 +35,10 @@ pub struct AgentBuilder {
     pub working_dir: Option<String>,
     pub todo_storage: Option<Arc<TodoStorage>>,
     pub mcp_status: Vec<McpServerStatus>,
+    /// Tools already in use by another agent, added as they are (a
+    /// subagent shares its parent's built-in tools).
+    pub shared_tools: Vec<Arc<dyn AnyTool>>,
+    redaction_secrets: Vec<(String, String)>,
 }
 
 impl AgentBuilder {
@@ -62,17 +67,23 @@ impl AgentBuilder {
             AgentError::ConfigurationError(format!("Failed to get LLM from config: {}", e))
         })?;
 
+        Ok(Self::default_with_llm(Arc::new(llm_client), model))
+    }
+
+    /// Like [`AgentBuilder::default`], on an LLM client the caller already
+    /// built, so that the config is not loaded again.
+    pub fn default_with_llm(llm_client: Arc<LlmClient>, model: String) -> Self {
         // Create default brain
-        let brain = Box::new(CoderBrain::new(Arc::new(llm_client), model));
+        let brain = Box::new(CoderBrain::new(llm_client, model));
 
         // Create default toolbox (using ToolConfig from shai-cli)
         // For now, create basic tools - we can expand this later
         let fs_log = Arc::new(FsOperationLog::new());
         let (tools, todo_storage) = Self::create_default_tools(fs_log.clone());
 
-        Ok(Self::with_brain(brain)
+        Self::with_brain(brain)
             .tools(tools)
-            .set_todo_storage(todo_storage))
+            .set_todo_storage(todo_storage)
     }
 
     /// Create AgentBuilder with a specific brain
@@ -90,6 +101,8 @@ impl AgentBuilder {
             working_dir: None,
             todo_storage: None,
             mcp_status: Vec::new(),
+            shared_tools: Vec::new(),
+            redaction_secrets: Vec::new(),
         }
     }
 
@@ -112,6 +125,8 @@ impl AgentBuilder {
             working_dir: parent.working_dir.clone(),
             todo_storage: Some(parent.todo_storage.clone()),
             mcp_status: Vec::new(),
+            shared_tools: Vec::new(),
+            redaction_secrets: Vec::new(),
         }
     }
 
@@ -171,6 +186,16 @@ impl AgentBuilder {
         self
     }
 
+    /// Add tool instances that are already shared with another agent.
+    ///
+    /// A `TaskTool`, `TaskWaitTool` or `TaskCancelTool` is bound to the one
+    /// agent that runs it, so it cannot be shared: one passed here is
+    /// ignored with a warning when the agent is built.
+    pub fn shared_tools(mut self, tools: Vec<Arc<dyn AnyTool>>) -> Self {
+        self.shared_tools = tools;
+        self
+    }
+
     pub fn permissions(mut self, permissions: ClaimManager) -> Self {
         self.permissions = permissions;
         self
@@ -187,6 +212,19 @@ impl AgentBuilder {
         self
     }
 
+    /// Permissions for an agent that runs without anyone to answer a prompt
+    /// (headless CLI, HTTP server). Tools that only read run; every other
+    /// tool is denied immediately. `allow_all` (`--yes`) grants everything.
+    pub fn headless_permissions(mut self, allow_all: bool) -> Self {
+        self.permissions.non_interactive();
+        if allow_all {
+            self.permissions.sudo();
+        } else {
+            self.permissions.no_sudo();
+        }
+        self
+    }
+
     /// Build the AgentCore with required runtime fields
     pub fn build(mut self) -> AgentCore {
         if let Some(goal) = self.goal {
@@ -200,7 +238,7 @@ impl AgentBuilder {
             .todo_storage
             .unwrap_or_else(|| Arc::new(TodoStorage::new()));
 
-        AgentCore::new(
+        let mut agent = AgentCore::new(
             self.session_id.clone(),
             self.brain,
             self.trace,
@@ -211,7 +249,56 @@ impl AgentBuilder {
             self.fs_operation_log,
             self.working_dir,
             todo_storage,
-        )
+        );
+        // One `task` tool per agent, and one of each companion: they are
+        // bound to the first `task` tool's background tasks, so a second
+        // one would start tasks its `task_wait` cannot find.
+        let mut seen = [false; 3];
+        agent.tool_ctx.available_tools.retain(|t| {
+            let any = t.as_any();
+            let kind = if any.downcast_ref::<crate::tools::TaskTool>().is_some() {
+                0
+            } else if any.downcast_ref::<crate::tools::TaskWaitTool>().is_some() {
+                1
+            } else if any.downcast_ref::<crate::tools::TaskCancelTool>().is_some() {
+                2
+            } else {
+                return true;
+            };
+            if std::mem::replace(&mut seen[kind], true) {
+                tracing::warn!(
+                    target: "agent::subagent",
+                    tool = %t.name(),
+                    "an agent has one {} tool; the second one is ignored",
+                    t.name()
+                );
+                return false;
+            }
+            true
+        });
+        // A TaskTool holds a link to the agent that runs it, and its
+        // companions are bound to that agent's background tasks; sharing one
+        // would let a later agent rebind it under the first one, or act on
+        // the first one's tasks. Each agent gets its own.
+        agent
+            .tool_ctx
+            .available_tools
+            .extend(self.shared_tools.into_iter().filter(|t| {
+                let any = t.as_any();
+                let bound = any.downcast_ref::<crate::tools::TaskTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskWaitTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskCancelTool>().is_some();
+                if bound {
+                    tracing::warn!(
+                        target: "agent::subagent",
+                        tool = %t.name(),
+                        "a task tool cannot be shared between agents; ignored"
+                    );
+                }
+                !bound
+            }));
+        agent.redaction_secrets = self.redaction_secrets;
+        agent
     }
 
     /// Create an AgentBuilder from an AgentConfig
@@ -264,6 +351,7 @@ impl AgentBuilder {
         builder.verification_config = config.verification.clone();
         builder.fs_operation_log = fs_log;
         builder.mcp_status = mcp_status;
+        builder.redaction_secrets = agent_redaction_secrets(&config, |key| std::env::var(key).ok());
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)
@@ -289,20 +377,38 @@ impl AgentBuilder {
         let todo_storage = Arc::new(TodoStorage::new());
 
         // Add builtin tools based on config
-        let builtin_tools_to_add = if config.tools.builtin.contains(&"*".to_string()) {
+        let mut builtin_tools_to_add: Vec<&str> = if config.tools.builtin.contains(&"*".to_string())
+        {
             TOOL_NAMES.to_vec()
         } else {
             // Add only specified tools
             config.tools.builtin.iter().map(|s| s.as_str()).collect()
         };
+        // A name listed twice gives one tool (two `task` tools would split
+        // the background tasks between them).
+        let mut listed = std::collections::HashSet::new();
+        builtin_tools_to_add.retain(|name| listed.insert(*name));
+        let mut excluded: Vec<&str> = config
+            .tools
+            .builtin_excluded
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        // `task` brings `task_wait` and `task_cancel` along, in the list and
+        // in the exclusions: background subagents need them.
+        for list in [&mut builtin_tools_to_add, &mut excluded] {
+            if list.contains(&crate::tools::task::TASK_TOOL_NAME) {
+                for companion in &crate::tools::task::TASK_TOOL_FAMILY[1..] {
+                    if !list.contains(companion) {
+                        list.push(companion);
+                    }
+                }
+            }
+        }
 
         for tool_name in builtin_tools_to_add {
             // Skip if tool is in builtin excluded list
-            if config
-                .tools
-                .builtin_excluded
-                .contains(&tool_name.to_string())
-            {
+            if excluded.contains(&tool_name) {
                 continue;
             }
 
@@ -313,7 +419,12 @@ impl AgentBuilder {
                 &config.compaction.find_exclude_patterns.clone(),
                 &config.tools.bash,
             ) {
-                Some(tool) => tools.push(tool),
+                Some(tool) => {
+                    if let Some(task) = tool.as_any().downcast_ref::<crate::tools::TaskTool>() {
+                        task.set_max_running(config.tools.task.max_running);
+                    }
+                    tools.push(tool)
+                }
                 None => {
                     return Err(AgentError::ConfigurationError(format!(
                         "Unknown builtin tool: {}",
@@ -502,5 +613,157 @@ impl AgentBuilder {
         // SSE and Stdio don't need OAuth handling for now
 
         Ok(config_changed)
+    }
+}
+
+/// Provider credential names read when a client is built.
+fn provider_credential_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "openai_compatible" => &["OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"],
+        "ollama" => &["OLLAMA_API_KEY", "OLLAMA_BASE_URL"],
+        "ovhcloud" => &["OVH_API_KEY", "OVH_BASE_URL"],
+        _ => &[],
+    }
+}
+
+/// Provider and MCP values an advisor should keep out of what it is sent.
+///
+/// [`LlmClient::create_provider`] takes a credential from the agent's
+/// `env_vars` and, when it is missing there, from the environment. The same
+/// lookup is done here, through `env`, so that a value the client was
+/// actually built with is known even when the agent file leaves it out.
+fn agent_redaction_secrets(
+    config: &AgentConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let entry: &HashMap<String, String> = &config.llm_provider.env_vars;
+    let mut secrets: Vec<(String, String)> = entry
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for key in provider_credential_names(&config.llm_provider.provider) {
+        let value = entry.get(*key).cloned().or_else(|| env(key));
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            if !secrets.iter().any(|(_, existing)| *existing == value) {
+                secrets.push(((*key).to_string(), value));
+            }
+        }
+    }
+    for mcp in config.tools.mcp.values() {
+        for (name, value) in crate::advisor::mcp_settings(&mcp.config) {
+            secrets.push((name.to_string(), value));
+        }
+    }
+    secrets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named_openai(env_vars: serde_json::Value) -> AgentConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "reviewer",
+            "description": "has its own provider",
+            "llm_provider": {
+                "provider": "openai",
+                "env_vars": env_vars,
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }
+        }))
+        .expect("named openai agent should deserialize")
+    }
+
+    #[test]
+    fn a_named_agents_environment_key_is_collected_for_redaction() {
+        const KEY: &str = "OPENAI_API_KEY";
+        const VALUE: &str = "user-env-key-for-advisor-redaction";
+        let config = named_openai(serde_json::json!({}));
+
+        let secrets =
+            agent_redaction_secrets(&config, |key| (key == KEY).then(|| VALUE.to_string()));
+
+        assert!(
+            secrets
+                .iter()
+                .any(|(name, value)| name == KEY && value == VALUE),
+            "a key taken from the environment must be kept out of what the advisor is sent; known names: {:?}",
+            secrets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_agents_own_key_wins_over_the_environment_and_is_kept_once() {
+        const KEY: &str = "OPENAI_API_KEY";
+        let config = named_openai(serde_json::json!({ KEY: "from-the-agent-file" }));
+
+        let secrets =
+            agent_redaction_secrets(&config, |_| Some("from-the-environment".to_string()));
+
+        let values: Vec<&str> = secrets
+            .iter()
+            .filter(|(name, _)| name == KEY)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(values, vec!["from-the-agent-file"]);
+    }
+
+    fn tool_names_for(tools: serde_json::Value) -> (Vec<String>, Vec<Box<dyn AnyTool>>) {
+        let mut config = named_openai(serde_json::json!({"OPENAI_API_KEY": "k"}));
+        config.tools = serde_json::from_value(tools).unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let (tools, _, _) = tokio::task::block_in_place(|| {
+            rt.block_on(AgentBuilder::create_tools_from_config(
+                &mut config,
+                Arc::new(FsOperationLog::new()),
+            ))
+        })
+        .unwrap();
+        (tools.iter().map(|t| t.name()).collect(), tools)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_brings_its_companions_and_the_running_limit_from_the_config() {
+        let (names, tools) = tool_names_for(serde_json::json!({
+            "builtin": ["read", "task"],
+            "task": {"max_running": 2}
+        }));
+        assert_eq!(names, vec!["read", "task", "task_wait", "task_cancel"]);
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(task.subagents().max_running(), 2);
+
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["*"],
+            "builtin_excluded": ["task"]
+        }));
+        for gone in crate::tools::task::TASK_TOOL_FAMILY {
+            assert!(!names.contains(&gone.to_string()), "{gone} in {names:?}");
+        }
+
+        // A name listed twice gives one tool.
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["task", "read", "task", "read"]
+        }));
+        assert_eq!(names, vec!["task", "read", "task_wait", "task_cancel"]);
+
+        let (names, tools) = tool_names_for(serde_json::json!({"builtin": ["*"]}));
+        assert!(names.contains(&"task_wait".to_string()));
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(
+            task.subagents().max_running(),
+            crate::tools::task::DEFAULT_MAX_RUNNING
+        );
     }
 }
