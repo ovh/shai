@@ -10,12 +10,13 @@ use openai_dive::v1::{
     },
 };
 use reqwest::{Method, RequestBuilder};
-use reqwest_eventsource::{Event, EventSource, RequestBuilderExt};
+use reqwest_eventsource::{retry::Never, Event, EventSource, RequestBuilderExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
+use std::time::Duration;
 
 use crate::error::{retry_after_from_headers, RateLimitedError};
 
@@ -89,6 +90,14 @@ pub struct NoHooks;
 #[async_trait]
 impl JsonHooks for NoHooks {}
 
+fn timeout_from_secs_str(value: Option<&str>, default: Duration) -> Duration {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
 /// Flexible chat client
 #[derive(Clone, Debug)]
 pub struct ChatClient {
@@ -101,15 +110,77 @@ pub struct ChatClient {
 }
 
 impl ChatClient {
+    /// Default time to wait for TCP/TLS connect (override: `SHAI_LLM_CONNECT_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default idle time allowed between successive body reads; each successful read
+    /// resets the timer (override: `SHAI_LLM_READ_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
     /// Create a new chat client
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            http_client: reqwest::Client::new(),
+            http_client: Self::build_http_client(),
             base_url,
             api_key,
             headers: None,
             organization: None,
             project: None,
+        }
+    }
+
+    pub(crate) fn build_http_client_with(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .expect("failed to build HTTP client")
+    }
+
+    fn build_http_client() -> reqwest::Client {
+        Self::build_http_client_with(
+            Self::connect_timeout_from_env(),
+            Self::read_timeout_from_env(),
+        )
+    }
+
+    fn connect_timeout_from_env() -> Duration {
+        Self::timeout_from_env(
+            "SHAI_LLM_CONNECT_TIMEOUT_SECS",
+            Self::DEFAULT_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn read_timeout_from_env() -> Duration {
+        Self::timeout_from_env("SHAI_LLM_READ_TIMEOUT_SECS", Self::DEFAULT_READ_TIMEOUT)
+    }
+
+    fn timeout_from_env(var: &str, default: Duration) -> Duration {
+        timeout_from_secs_str(std::env::var(var).ok().as_deref(), default)
+    }
+
+    /// Map a transport-layer failure to a [`ChatError`] that the retry layer can classify.
+    pub(crate) fn chat_error_from_reqwest(error: reqwest::Error) -> ChatError {
+        if error.is_timeout() || error.is_connect() {
+            ChatError::Api(APIError::ServerError(format!("HTTP client error: {error}")))
+        } else {
+            ChatError::Api(APIError::ParseError(error.to_string()))
+        }
+    }
+
+    fn api_error_from_eventsource(error: reqwest_eventsource::Error) -> APIError {
+        match Self::chat_error_from_eventsource(error) {
+            ChatError::Api(api_error) => api_error,
+            ChatError::RateLimited(e) => APIError::StreamError(e.to_string()),
+        }
+    }
+
+    fn chat_error_from_eventsource(error: reqwest_eventsource::Error) -> ChatError {
+        match error {
+            reqwest_eventsource::Error::Transport(err) => Self::chat_error_from_reqwest(err),
+            other => ChatError::Api(APIError::StreamError(other.to_string())),
         }
     }
 
@@ -181,7 +252,7 @@ impl ChatClient {
                     Err(Self::error_from_status(status, retry_after, error_text))
                 }
             }
-            Err(error) => Err(ChatError::Api(APIError::ParseError(error.to_string()))),
+            Err(error) => Err(Self::chat_error_from_reqwest(error)),
         }
     }
 
@@ -209,7 +280,7 @@ impl ChatClient {
         let response_text = response
             .text()
             .await
-            .map_err(|error| APIError::ParseError(error.to_string()))?;
+            .map_err(Self::chat_error_from_reqwest)?;
 
         let mut response_json: Value = serde_json::from_str(&response_text)
             .map_err(|e| APIError::ParseError(e.to_string()))?;
@@ -243,6 +314,7 @@ impl ChatClient {
             .json(&json)
             .eventsource()
             .map_err(|e| APIError::ParseError(e.to_string()))?;
+        event_source.set_retry_policy(Box::new(Never));
 
         // Wait for the connection to be established before returning the
         // stream. A healthy connection emits `Event::Open` first; HTTP errors
@@ -264,7 +336,7 @@ impl ChatClient {
                     content_type, error_text
                 ))));
             }
-            Some(Err(e)) => return Err(ChatError::Api(APIError::StreamError(e.to_string()))),
+            Some(Err(e)) => return Err(Self::chat_error_from_eventsource(e)),
             Some(Ok(_)) => {
                 return Err(ChatError::Api(APIError::StreamError(
                     "unexpected event before stream open".to_string(),
@@ -306,7 +378,10 @@ impl ChatClient {
                             Err(e) => yield Err(APIError::ParseError(e.to_string())),
                         }
                     }
-                    Err(e) => yield Err(APIError::StreamError(e.to_string())),
+                    Err(e) => {
+                        yield Err(Self::api_error_from_eventsource(e));
+                        break;
+                    }
                 }
             }
         };
@@ -494,5 +569,241 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].id.as_deref(), Some("chatcmpl-test"));
         assert_eq!(chunks[0].choices.len(), 1);
+    }
+
+    #[test]
+    fn timeout_from_secs_str_uses_default_and_parses_override() {
+        assert_eq!(
+            timeout_from_secs_str(None, Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("45"), Duration::from_secs(10)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("nope"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("0"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+    }
+
+    fn test_chat_client(base_url: String, connect: Duration, read: Duration) -> ChatClient {
+        ChatClient {
+            http_client: ChatClient::build_http_client_with(connect, read),
+            base_url,
+            api_key: "test-key".into(),
+            headers: None,
+            organization: None,
+            project: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completion_connect_failure_is_server_error() {
+        // Raw listener: need a refused connection; mockito always accepts.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
+        let err = client
+            .chat_completion(&sample_params(), &NoHooks)
+            .await
+            .expect_err("expected connect error");
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_errors_when_response_body_stalls() {
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: mockito cannot pause mid-chunked body past a read timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let read_timeout = Duration::from_millis(120);
+        let stall = Duration::from_millis(400);
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nchunk\r\n",
+                )
+                .await
+                .expect("write first chunk");
+            tokio::time::sleep(stall).await;
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+        let err = client
+            .chat_completion(&sample_params(), &NoHooks)
+            .await
+            .expect_err("expected read stall timeout");
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_timeout_allows_active_trickle_past_idle_budget() {
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: need timed gaps between chunk writes; mockito has no trickle API.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let gap = Duration::from_millis(40);
+        let read_timeout = Duration::from_millis(150);
+        let chunks = 6usize;
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            for i in 0..chunks {
+                let payload = format!("{i:05}");
+                let chunk = format!("5\r\n{payload}\r\n");
+                socket
+                    .write_all(chunk.as_bytes())
+                    .await
+                    .expect("write chunk");
+                tokio::time::sleep(gap).await;
+            }
+            socket.write_all(b"0\r\n\r\n").await.expect("write end");
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+        let response = client
+            .http_client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("request should complete");
+        let text = response.text().await.expect("body");
+        assert_eq!(text.len(), chunks * 5);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_idle_stall_errors_without_reposting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: stalled SSE after the first event; mockito cannot hold the stream open.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_in_server = posts.clone();
+        let read_timeout = Duration::from_millis(120);
+        const SSE_CHUNK: &[u8] = b"data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let posts = posts_in_server.clone();
+                tokio::spawn(async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    let mut socket = socket;
+                    drain_http_headers(&mut socket).await;
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                        )
+                        .await
+                        .expect("write sse headers");
+                    socket.write_all(SSE_CHUNK).await.expect("write sse event");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+
+        let first_err = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = client
+                .chat_completion_stream(&sample_params(), NoHooks)
+                .await
+                .expect("stream opens");
+            let mut first_err = None;
+            let observe_until = tokio::time::Instant::now() + Duration::from_millis(900);
+            while tokio::time::Instant::now() < observe_until {
+                let remaining =
+                    observe_until.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(Err(err))) if first_err.is_none() => first_err = Some(err),
+                    Ok(Some(Err(_))) | Ok(Some(Ok(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            first_err.expect("expected a stream error before observe window ended")
+        })
+        .await
+        .expect("stall should surface within bounded time");
+
+        assert!(
+            matches!(first_err, APIError::ServerError(_)),
+            "{first_err:?}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST on stall");
+    }
+
+    async fn drain_http_headers(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn default_http_timeouts() {
+        assert_eq!(ChatClient::DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(ChatClient::DEFAULT_READ_TIMEOUT, Duration::from_secs(300));
     }
 }
