@@ -17,10 +17,10 @@ jobs:
             target: x86_64-unknown-linux-musl
             binary_name: shai
             asset_name: shai-linux-x86_64
-#          - os: windows-latest
-#            target: x86_64-pc-windows-msvc
-#            binary_name: shai.exe
-#            asset_name: shai-windows-x86_64.exe
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary_name: shai.exe
+            asset_name: shai-windows-x86_64.exe
           - os: macos-latest
             target: x86_64-apple-darwin
             binary_name: shai
@@ -86,6 +86,23 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: |
           cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} ${{ matrix.asset_name }}
+
+      # Runtime verification for Windows bash shell resolution and Job Object teardown
+      # on a real windows-latest runner (not covered by the Ubuntu lint-and-test job).
+      # `cargo check` first so Send/Sync / dead_code regressions fail before tests.
+      - name: Windows bash tool check
+        if: matrix.os == 'windows-latest'
+        run: cargo check -p shai-core --all-targets
+
+      - name: Windows bash tool tests
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p shai-core --lib -- tools::bash
+
+      - name: Smoke-test Windows binary
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          "./${{ matrix.asset_name }}" --version
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

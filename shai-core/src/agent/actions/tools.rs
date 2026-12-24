@@ -621,6 +621,94 @@ mod tests {
             .expect("internal channel closed");
     }
 
+    #[cfg(unix)]
+    async fn spawn_sleeping_bash(
+        dir: &std::path::Path,
+        token: CancellationToken,
+    ) -> (JoinHandle<ToolResult>, Vec<i32>) {
+        // bash -> sleep, and bash -> sh -> sleep; PIDs recorded in files.
+        let command = "echo $$ > leader.pid; \
+             sh -c 'sleep 60 & echo $! > grandchild.pid; wait' & \
+             sleep 60 & echo $! > sibling.pid; \
+             wait";
+        let mut claims = ClaimManager::new();
+        claims.sudo();
+        let (_internal_tx, internal_rx) = broadcast::channel(16);
+        let handle = AgentCore::spawn_tool_exec(
+            make_tool("bash"),
+            make_call(
+                "bash",
+                serde_json::json!({
+                    "command": command,
+                    "timeout": 90,
+                    "working_dir": dir.to_string_lossy(),
+                }),
+            ),
+            token,
+            Arc::new(RwLock::new(claims)),
+            None,
+            internal_rx,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pids = loop {
+            let pids: Vec<i32> = ["leader.pid", "grandchild.pid", "sibling.pid"]
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == 3 {
+                break pids;
+            }
+            assert!(std::time::Instant::now() < deadline, "bash never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        (handle, pids)
+    }
+
+    #[cfg(unix)]
+    async fn assert_processes_gone(pids: &[i32]) {
+        // Zombie-aware and portable: see `test_proc::process_is_alive`.
+        let is_alive = crate::tools::test_proc::process_is_alive;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let alive: Vec<i32> = pids.iter().copied().filter(|p| is_alive(*p)).collect();
+            if alive.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "processes survived cancellation: {alive:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The outer `select!` in `spawn_tool_exec` can win the race against the
+    /// tool's own cancel handling and drop the bash future mid-flight.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_bash_call_kills_its_whole_process_group() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = CancellationToken::new();
+        let (handle, pids) = spawn_sleeping_bash(dir.path(), token.clone()).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(pids.clone());
+        token.cancel();
+        let result = handle.await.expect("tool execution task panicked");
+        assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
+        assert_processes_gone(&pids).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_a_bash_call_kills_its_whole_process_group() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (handle, pids) = spawn_sleeping_bash(dir.path(), CancellationToken::new()).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(pids.clone());
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_processes_gone(&pids).await;
+    }
+
     #[tokio::test]
     async fn plan_mode_denies_write_tool_when_non_interactive() {
         let result = exec_non_interactive(
