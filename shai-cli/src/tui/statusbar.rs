@@ -111,6 +111,11 @@ impl StatusBar {
         self.theme.palette()
     }
 
+    #[cfg(test)]
+    pub(crate) fn model_for_test(&self) -> &str {
+        &self.info.model
+    }
+
     pub fn set_model(&mut self, model: &str) {
         self.info.model = model.to_string();
     }

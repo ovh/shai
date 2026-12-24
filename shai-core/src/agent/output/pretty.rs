@@ -151,6 +151,13 @@ impl PrettyFormatter {
                 // Todo updates are displayed in the sidebar, not in the main output
                 None
             }
+            AgentEvent::ModelSwitched { .. }
+            | AgentEvent::AdvisorNote { .. }
+            | AgentEvent::AdvisorFailed { .. }
+            | AgentEvent::SessionModelChanged { .. } => {
+                // One-line notices, rendered by each front-end (see `notice_text`)
+                None
+            }
         }
         .map(|s| format!("\n{}", s))
     }

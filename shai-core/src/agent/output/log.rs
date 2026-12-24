@@ -86,6 +86,25 @@ impl FileEventLogger {
             AgentEvent::TodoUpdated { todos } => {
                 format!("TodoUpdated: {} item(s)", todos.len())
             }
+            AgentEvent::ModelSwitched { provider, model } => {
+                format!("ModelSwitched: {}/{}", provider, model)
+            }
+            AgentEvent::SessionModelChanged {
+                provider, model, ..
+            } => {
+                use crate::config::model_switch::redact;
+                format!(
+                    "SessionModelChanged: {}/{}",
+                    redact(provider),
+                    redact(model)
+                )
+            }
+            AgentEvent::AdvisorNote { severity, note } => {
+                format!("AdvisorNote: {} - {}", severity, note)
+            }
+            AgentEvent::AdvisorFailed { error, disabled } => {
+                format!("AdvisorFailed: {} (disabled={})", error, disabled)
+            }
         };
 
         let log_line = format!(

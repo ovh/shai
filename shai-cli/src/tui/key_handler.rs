@@ -37,11 +37,19 @@ impl App<'_> {
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL);
                 match key_event.code {
-                    KeyCode::PageUp => {
+                    // While the model picker is open and no permission
+                    // prompt is waiting, PageUp/PageDown move its selection.
+                    KeyCode::PageUp
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_up(3);
                         return Ok(());
                     }
-                    KeyCode::PageDown => {
+                    KeyCode::PageDown
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_down(3);
                         return Ok(());
                     }
@@ -79,6 +87,10 @@ impl App<'_> {
                         let session_id = session.session_id.clone();
                         let trace = session.trace.clone();
 
+                        let agent_name = self.agent_meta.name().map(|s| s.to_string());
+                        if !self.may_replace_agent(agent_name.as_deref()) {
+                            return Ok(());
+                        }
                         self.input.alert_msg(
                             &format!("Restoring session {}...", &session_id[..8]),
                             Duration::from_secs(2),
@@ -88,7 +100,7 @@ impl App<'_> {
                             let _ = agent.controller.terminate().await;
                         }
 
-                        let agent_name = self.agent_meta.name().map(|s| s.to_string());
+                        self.session_options.reset_prewalk_signals();
                         self.start_agent(agent_name.as_deref()).await.map_err(|e| {
                             io::Error::other(format!("Failed to start agent: {}", e))
                         })?;
@@ -151,6 +163,34 @@ impl App<'_> {
         Ok(())
     }
 
+    /// True while a permission prompt is waiting for an answer.
+    fn permission_prompt_open(&self) -> bool {
+        matches!(
+            self.ui_state.modal_state,
+            AppModalState::PermissionModal { .. }
+        )
+    }
+
+    async fn handle_model_picker_key(
+        &mut self,
+        key_event: crossterm::event::KeyEvent,
+    ) -> io::Result<()> {
+        use super::model_picker::ModelPickerAction;
+
+        let picker = self.ui_state.model_picker.as_mut().unwrap();
+        match picker.handle_key_event(key_event) {
+            Some(ModelPickerAction::Selected(spec)) => {
+                self.ui_state.model_picker = None;
+                self.switch_session_model(&spec).await;
+            }
+            Some(ModelPickerAction::Cancelled) => {
+                self.ui_state.model_picker = None;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     pub(crate) async fn handle_key_event(
         &mut self,
         key_event: crossterm::event::KeyEvent,
@@ -166,6 +206,11 @@ impl App<'_> {
 
         if self.ui_state.agent_picker.is_some() {
             return self.handle_agent_picker_key(key_event).await;
+        }
+
+        // A permission prompt is answered before the model picker sees keys.
+        if self.ui_state.model_picker.is_some() && !self.permission_prompt_open() {
+            return self.handle_model_picker_key(key_event).await;
         }
 
         if self
@@ -600,6 +645,28 @@ impl App<'_> {
                 }
 
                 if let Some(ref mut picker) = self.ui_state.agent_picker {
+                    let picker_area = Rect {
+                        x: 2,
+                        y: 1,
+                        width: frame.area().width.saturating_sub(4),
+                        height: frame.area().height.saturating_sub(2),
+                    };
+                    frame.render_widget(Clear, picker_area);
+                    frame.buffer_mut().set_style(picker_area, bg);
+                    picker.draw(frame, picker_area);
+                }
+
+                // A waiting permission prompt is drawn instead of the picker.
+                let permission_open = matches!(
+                    self.ui_state.modal_state,
+                    AppModalState::PermissionModal { .. }
+                );
+                if let Some(picker) = self
+                    .ui_state
+                    .model_picker
+                    .as_mut()
+                    .filter(|_| !permission_open)
+                {
                     let picker_area = Rect {
                         x: 2,
                         y: 1,
