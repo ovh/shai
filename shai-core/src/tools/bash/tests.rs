@@ -26,6 +26,7 @@ fn isolated_dir() -> (tempfile::TempDir, Option<String>) {
 }
 
 /// Char-boundary-safe excerpt around stderr pollution (usually appended at the end).
+#[cfg(unix)]
 fn deleted_cwd_pollution_snippet(output: &str) -> String {
     const RADIUS: usize = 120;
     const NEEDLES: [&str; 2] = [
@@ -58,6 +59,7 @@ fn deleted_cwd_pollution_snippet(output: &str) -> String {
 
 /// These commands are stdout-only; stderr appended by the tool means the child
 /// inherited a bad cwd (see `isolated_dir`).
+#[cfg(unix)]
 fn assert_no_deleted_cwd_pollution(output: &str) {
     assert!(
         !output.contains("shell-init: error retrieving current directory"),
@@ -86,6 +88,30 @@ async fn test_bash_tool_creation() {
     let tool = BashTool::new();
     assert_eq!(&tool.name(), "bash");
     assert!(!tool.description().is_empty());
+}
+
+#[tokio::test]
+async fn missing_working_dir_is_not_reported_as_missing_shell() {
+    let tool = BashTool::new();
+    let missing = std::env::temp_dir().join("shai-bash-missing-working-dir-9f3c2a");
+    let _ = std::fs::remove_dir_all(&missing);
+    assert!(!missing.exists());
+    let params = BashToolParams {
+        command: "echo hello".to_string(),
+        timeout: Some(10),
+        working_dir: Some(missing.to_string_lossy().into_owned()),
+        env: HashMap::new(),
+    };
+    let result = Tool::execute(&tool, params, None).await;
+    let err = error_text(&result);
+    assert!(
+        !err.contains("No supported shell"),
+        "missing working_dir was reported as a missing shell: {err}"
+    );
+    assert!(
+        err.contains("working directory does not exist"),
+        "expected a working-directory error, got: {err}"
+    );
 }
 
 #[tokio::test]
@@ -235,6 +261,8 @@ async fn test_max_timeout_caps_huge_value() {
     }
 }
 
+// python3 flood helpers: keep on unix (Windows runners may lack `python3` on PATH).
+#[cfg(unix)]
 #[tokio::test]
 async fn test_drain_buffer_bounded_under_flood() {
     // Flooding stdout must not grow the drain buffer without bound.
@@ -266,6 +294,7 @@ async fn test_drain_buffer_bounded_under_flood() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_drain_truncation_keeps_utf8_char_boundary() {
     // 30000 x 3-byte '€' = 90000 bytes; excess (24464) is not a
@@ -296,6 +325,7 @@ async fn test_drain_truncation_keeps_utf8_char_boundary() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_drain_truncation_marker_on_success_over_cap() {
     // A successful command >64KiB must keep the tail, drop the head,
@@ -333,7 +363,7 @@ sys.stdout.buffer.flush()
             !output.contains("HEAD_UNIQUE_MARKER"),
             "head must have been dropped by the 64 KiB cap"
         );
-        // Marker + at most 64KiB body (UTF-8 ASCII here) — allow small slack for marker.
+        // Marker + at most 64KiB body (UTF-8 ASCII here) -- allow small slack for marker.
         assert!(
             output.len() <= 64 * 1024 + 200,
             "output should stay near the cap, got {}",
@@ -349,6 +379,7 @@ fn test_resolve_timeout_helpers_exported() {
     assert_eq!(resolve_timeout_secs(Some(0), &cfg), Some(300));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_utf8_multibyte_split_across_8kb_boundary() {
     // Force a 3-byte UTF-8 codepoint (€ = e2 82 ac) to straddle the
@@ -677,5 +708,258 @@ mod cancel_kills_group {
             is_alive(pid),
             "backgrounded child was killed on normal exit"
         );
+    }
+}
+
+// --- Windows Job Object: timeout/cancel must kill the descendant tree --------
+
+#[cfg(windows)]
+mod windows_job_object {
+    use super::*;
+    use crate::tools::test_proc::{process_is_alive as is_alive, KillRecorded};
+    use crate::tools::types::ToolResult;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    /// Spawn a real Win32 PowerShell child that records `$PID` (Win32, not the
+    /// MSYS2 POSIX id Git Bash would write for `$$` / `$!`) and then loops.
+    /// Single-quoted so bash does not expand `$PID` / `$true`.
+    const WIN32_CHILD_LOOP: &str = "powershell.exe -NoProfile -NonInteractive -Command \
+         'Set-Content -Path child.pid -Value $PID -Encoding ascii; \
+          while ($true) { Start-Sleep -Seconds 1 }'";
+
+    /// Same Win32 child, but keeps writing so a leaked descendant would hold
+    /// the inherited stdout pipe open across a timeout.
+    const WIN32_CHILD_HELD_STDOUT: &str = "powershell.exe -NoProfile -NonInteractive -Command \
+         'Set-Content -Path child.pid -Value $PID -Encoding ascii; \
+          while ($true) { Write-Output HELD; Start-Sleep -Seconds 1 }'";
+
+    fn params(dir: &Path, command: &str, timeout: u32) -> BashToolParams {
+        BashToolParams {
+            command: command.to_string(),
+            timeout: Some(timeout),
+            working_dir: Some(dir.to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn read_win32_child_pid(dir: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(s) = std::fs::read_to_string(dir.join("child.pid")) {
+                if let Ok(pid) = s.trim().parse::<i32>() {
+                    if pid > 0 {
+                        return pid;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Win32 child never wrote child.pid under {dir:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn assert_dead(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if !is_alive(pid) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Win32 child {pid} survived job teardown"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Fail fast if `is_alive` cannot see the PID we recorded -- otherwise
+    /// `assert_dead` would pass vacuously on a bogus (e.g. MSYS) id.
+    fn assert_alive_now(pid: i32) {
+        assert!(
+            is_alive(pid),
+            "recorded PID {pid} is not a live Win32 process before teardown \
+             (MSYS2 POSIX ids from $$/$! are not valid here)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cmd_preserves_embedded_double_quotes() {
+        use crate::tools::bash::shell::ResolvedShell;
+        let shell = ResolvedShell::Cmd(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("cmd.exe"),
+        );
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, r#"echo "quoted-ok""#);
+        let output = cmd.output().await.expect("cmd.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "cmd failed: status={:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("\"quoted-ok\""),
+            "cmd did not receive the quoted argument intact: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains(r#"\"quoted-ok\""#),
+            "cmd saw backslash-escaped quotes: {stdout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_propagates_native_exit_code() {
+        use crate::tools::bash::shell::ResolvedShell;
+        let shell = ResolvedShell::PowerShell(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        );
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "cmd.exe /c exit 7");
+        let status = cmd.status().await.expect("powershell.exe should spawn");
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "PowerShell wrapper must surface the native exit code, got {status:?}"
+        );
+    }
+
+    fn windows_powershell_shell() -> crate::tools::bash::shell::ResolvedShell {
+        crate::tools::bash::shell::ResolvedShell::PowerShell(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        )
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_success_after_native_failure_is_success() {
+        let shell = windows_powershell_shell();
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "cmd.exe /c exit 7; Write-Output ok");
+        let output = cmd.output().await.expect("powershell.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "a successful cmdlet after a native failure must exit 0, got {:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.to_ascii_lowercase().contains("ok"), "{stdout}");
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_allows_trailing_comment() {
+        let shell = windows_powershell_shell();
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "Write-Output ok # comment");
+        let output = cmd.output().await.expect("powershell.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "trailing comment must not break the wrapper, got {:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.to_ascii_lowercase().contains("ok"), "{stdout}");
+    }
+
+    #[tokio::test]
+    async fn windows_basic_command_execution() {
+        let (_wd_guard, wd) = isolated_dir();
+        let tool = BashTool::new();
+        let params = BashToolParams {
+            command: "echo windows-ok".to_string(),
+            timeout: Some(30),
+            working_dir: wd,
+            env: HashMap::new(),
+        };
+        let result = Tool::execute(&tool, params, None).await;
+        assert!(result.is_success(), "{result:?}");
+        if let ToolResult::Success { output, .. } = result {
+            assert!(
+                output.to_ascii_lowercase().contains("windows-ok"),
+                "{output}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_descendant_holding_stdout_promptly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let started = Instant::now();
+        let run = tokio::spawn({
+            let tool = BashTool::new();
+            let p = params(dir.path(), WIN32_CHILD_HELD_STDOUT, 2);
+            async move { Tool::execute(&tool, p, None).await }
+        });
+        let pid = read_win32_child_pid(dir.path()).await;
+        let _cleanup = KillRecorded(vec![pid]);
+        assert_alive_now(pid);
+        let result = run.await.unwrap();
+        assert!(
+            started.elapsed().as_secs() < 6,
+            "timeout should return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_error(), "{result:?}");
+        let err = error_text(&result);
+        assert!(err.contains("killed after 2"), "{err}");
+        assert_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_token_kills_descendant_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = CancellationToken::new();
+        let tool = BashTool::new();
+        let p = params(dir.path(), WIN32_CHILD_LOOP, 90);
+        let run = tokio::spawn({
+            let token = token.clone();
+            async move { Tool::execute(&tool, p, Some(token)).await }
+        });
+        let pid = read_win32_child_pid(dir.path()).await;
+        let _cleanup = KillRecorded(vec![pid]);
+        assert_alive_now(pid);
+        token.cancel();
+        let result = run.await.unwrap();
+        assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
+        assert_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_descendant_tree_via_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), WIN32_CHILD_LOOP, 90);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pid = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pid = read_win32_child_pid(dir.path()) => pid,
+        };
+        let _cleanup = KillRecorded(vec![pid]);
+        assert_alive_now(pid);
+        drop(fut);
+        assert_dead(pid).await;
     }
 }
