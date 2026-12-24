@@ -22,6 +22,83 @@ pub(crate) fn drain_truncation_marker() -> String {
     )
 }
 
+/// Grace period between SIGTERM and SIGKILL when a [`ProcessGroupGuard`] fires.
+#[cfg(unix)]
+const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
+
+/// Kills the command's whole process group if it is dropped while armed.
+///
+/// `execute_command` can be abandoned at any `.await` (the caller's `select!`
+/// on a cancel token, an aborted task, a dropped session). Without a guard the
+/// future is dropped before `kill_process_group` runs, and because the command
+/// runs in its own group, killing bash alone would not reach its children.
+/// The guard therefore signals the whole group, bash included, so bash gets
+/// the same grace period as its descendants and can run its TERM and EXIT
+/// traps. `kill_on_drop` is deliberately not set on unix: it would SIGKILL
+/// bash as soon as `child` drops, right after this guard fires, and skip that
+/// grace period. It is only set on non-unix targets, which have no guard.
+/// Drop is synchronous, so SIGTERM is sent immediately and
+/// the SIGKILL follows from a short-lived thread, which works even if the
+/// runtime is already shutting down.
+///
+/// Limits of the delayed SIGKILL:
+/// - It is lost if the shai process itself exits within the
+///   [`DROP_KILL_GRACE`] window, because the thread dies with the process.
+///   Bash and its descendants then receive only SIGTERM, so any of them that
+///   trap or ignore SIGTERM would survive.
+/// - If the group has fully exited and its ID is reused by an unrelated
+///   process group within that window, the SIGKILL could hit the new group.
+///   This is a theoretical risk: reuse within 100 ms is extremely unlikely.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0),
+        }
+    }
+
+    /// The command finished (or was already killed explicitly): do nothing on drop.
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        let escalated = std::thread::Builder::new()
+            .name("bash-pgroup-kill".into())
+            .spawn(move || {
+                // Tests may hold the escalation back until they release it.
+                #[cfg(test)]
+                if !test_hooks::wait_if_escalation_held(pgid) {
+                    std::thread::sleep(DROP_KILL_GRACE);
+                }
+                #[cfg(not(test))]
+                std::thread::sleep(DROP_KILL_GRACE);
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            });
+        if escalated.is_err() {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 struct DrainBuf {
     bytes: Vec<u8>,
     truncated: bool,
@@ -219,10 +296,29 @@ impl BashTool {
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
 
+        // Unix relies on `ProcessGroupGuard` (see its docs); elsewhere this is
+        // the only cleanup when the future is dropped.
+        #[cfg(not(unix))]
+        cmd.kill_on_drop(true);
+
         #[cfg(unix)]
         cmd.process_group(0);
 
         let mut child = cmd.spawn()?;
+        // Declared after `child` so it drops first and signals the whole group.
+        #[cfg(unix)]
+        let mut group_guard = ProcessGroupGuard::new(child.id());
+        #[cfg(unix)]
+        if group_guard.pgid.is_none() {
+            // Backstop, unreachable in practice (`child.id()` is only None once
+            // the child is reaped): without a group ID the guard cannot signal
+            // anything on drop, so make sure bash itself is killed.
+            let _ = child.start_kill();
+        }
+
+        // Test hook: simulate an error on one of the `?` paths after spawn.
+        #[cfg(all(test, unix))]
+        test_hooks::fail_after_spawn_if_requested(params.working_dir.as_deref()).await?;
 
         let stdout_buf = Arc::new(Mutex::new(DrainBuf::new()));
         let stderr_buf = Arc::new(Mutex::new(DrainBuf::new()));
@@ -261,6 +357,9 @@ impl BashTool {
         tokio::select! {
             wait_result = child.wait() => {
                 let exit_status = wait_result?;
+                // Normal exit: leave any intentionally backgrounded children alone.
+                #[cfg(unix)]
+                group_guard.disarm();
                 // Process exited: wait for readers to finish draining the pipes.
                 // Still bound the wait so a leaked descendant cannot hang us forever.
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
@@ -269,12 +368,16 @@ impl BashTool {
             }
             _ = cancel_future => {
                 Self::kill_process_group(&mut child).await;
+                #[cfg(unix)]
+                group_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 Err("Command was cancelled by user".into())
             }
             timed_out = timeout_future => {
                 let timeout_secs = timed_out.expect("timeout_future only completes with Some");
                 Self::kill_process_group(&mut child).await;
+                #[cfg(unix)]
+                group_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 let stdout_output = Self::snapshot(&stdout_buf);
                 let stderr_output = Self::snapshot(&stderr_buf);
@@ -421,5 +524,99 @@ impl BashTool {
                 }
             }
         }
+    }
+}
+
+/// Test-only hooks, keyed by the command's process-group ID or working
+/// directory so tests running in parallel do not affect each other.
+#[cfg(all(test, unix))]
+pub(super) mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+    fn gates() -> &'static Mutex<HashMap<i32, Gate>> {
+        static GATES: OnceLock<Mutex<HashMap<i32, Gate>>> = OnceLock::new();
+        GATES.get_or_init(Default::default)
+    }
+
+    /// Longest a held escalation waits for its release before escalating anyway.
+    const HELD_ESCALATION_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Holds back the guard's SIGKILL escalation for `pgid` until the returned
+    /// guard is released or dropped (or [`HELD_ESCALATION_LIMIT`] passes).
+    pub(crate) fn hold_escalation(pgid: i32) -> EscalationHold {
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        gates().lock().unwrap().insert(pgid, gate);
+        EscalationHold { pgid }
+    }
+
+    pub(crate) struct EscalationHold {
+        pgid: i32,
+    }
+
+    impl EscalationHold {
+        pub(crate) fn release(self) {}
+    }
+
+    impl Drop for EscalationHold {
+        fn drop(&mut self) {
+            if let Some(gate) = gates().lock().unwrap().remove(&self.pgid) {
+                *gate.0.lock().unwrap() = true;
+                gate.1.notify_all();
+            }
+        }
+    }
+
+    /// Called on the escalation thread. Returns true if an escalation hold for
+    /// `pgid` was waited on (released or timed out), so the caller skips the
+    /// normal grace sleep.
+    pub(super) fn wait_if_escalation_held(pgid: i32) -> bool {
+        let Some(gate) = gates().lock().unwrap().get(&pgid).cloned() else {
+            return false;
+        };
+        let deadline = Instant::now() + HELD_ESCALATION_LIMIT;
+        let mut released = gate.0.lock().unwrap();
+        while !*released {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            released = gate.1.wait_timeout(released, deadline - now).unwrap().0;
+        }
+        true
+    }
+
+    fn fail_dirs() -> &'static Mutex<Vec<PathBuf>> {
+        static DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+        DIRS.get_or_init(Default::default)
+    }
+
+    const FAIL_AFTER_SPAWN_MARKER: &str = ".shai-test-fail-after-spawn";
+
+    /// Makes `execute_command` return an error right after spawning, once the
+    /// test creates the "go" file in `dir` (so the test can first record PIDs).
+    pub(crate) fn fail_after_spawn_when_released(dir: &Path) {
+        fail_dirs().lock().unwrap().push(dir.to_path_buf());
+    }
+
+    pub(super) async fn fail_after_spawn_if_requested(
+        dir: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(dir) = dir.map(Path::new) else {
+            return Ok(());
+        };
+        if !fail_dirs().lock().unwrap().iter().any(|d| d == dir) {
+            return Ok(());
+        }
+        let go = dir.join(FAIL_AFTER_SPAWN_MARKER);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !go.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("test hook: forced error after spawn".into())
     }
 }

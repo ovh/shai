@@ -424,3 +424,258 @@ async fn test_secret_env_vars_not_inherited() {
         );
     }
 }
+
+// --- cancellation must take the whole process group down (unix) -------------
+
+#[cfg(unix)]
+mod cancel_kills_group {
+    use super::*;
+    use crate::tools::test_proc::{process_is_alive as is_alive, KillRecorded};
+    use crate::tools::types::ToolResult;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    /// bash (leader) -> sh (child) -> sleep (grandchild), plus a direct sleep.
+    /// Each PID is written to its own file in `dir`.
+    const GROUP_CMD: &str = "echo $$ > leader.pid; \
+         sh -c 'echo $$ > child.pid; sleep 60 & echo $! > grandchild.pid; wait' & \
+         sleep 60 & echo $! > sibling.pid; \
+         wait";
+    /// Same tree, but every process ignores SIGTERM, so only SIGKILL ends it.
+    const GROUP_CMD_IGNORE_TERM: &str = "trap '' TERM; echo $$ > leader.pid; \
+         sh -c 'trap \"\" TERM; echo $$ > child.pid; sleep 60 & echo $! > grandchild.pid; wait' & \
+         sleep 60 & echo $! > sibling.pid; \
+         wait";
+    const PID_FILES: [&str; 4] = ["leader.pid", "child.pid", "grandchild.pid", "sibling.pid"];
+
+    fn params(dir: &Path, command: &str) -> BashToolParams {
+        BashToolParams {
+            command: command.to_string(),
+            timeout: Some(90),
+            working_dir: Some(dir.to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn read_pids(dir: &Path) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = PID_FILES
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == PID_FILES.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn read_pids_named(dir: &Path, files: &[&str]) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = files
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == files.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn assert_all_dead(pids: &[i32]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive: Vec<i32> = pids.iter().copied().filter(|p| is_alive(*p)).collect();
+            if alive.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "processes survived cancellation: {alive:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_token_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = CancellationToken::new();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let run = tokio::spawn({
+            let token = token.clone();
+            async move { Tool::execute(&tool, p, Some(token)).await }
+        });
+        let pids = read_pids(dir.path()).await;
+        let _cleanup = KillRecorded(pids.clone());
+        token.cancel();
+        let result = run.await.unwrap();
+        assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        drop(fut);
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn aborting_the_task_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let run = tokio::spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = read_pids(dir.path()).await;
+        let _cleanup = KillRecorded(pids.clone());
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_all_dead(&pids).await;
+    }
+
+    #[test]
+    fn dropping_the_runtime_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        rt.spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = rt.block_on(read_pids(dir.path()));
+        let _cleanup = KillRecorded(pids.clone());
+        drop(rt);
+        let check = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        check.block_on(assert_all_dead(&pids));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_group_that_ignores_sigterm() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD_IGNORE_TERM);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        // Sanity: the tree really ignores SIGTERM, so survival would prove
+        // the SIGKILL escalation never ran.
+        unsafe { libc::kill(pids[3], libc::SIGTERM) };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(is_alive(pids[3]), "sleep did not ignore SIGTERM");
+        drop(fut);
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_lets_bash_run_its_term_trap() {
+        // bash must get the SIGTERM grace period, not an immediate SIGKILL,
+        // so its TERM trap runs and writes the marker.
+        //
+        // The trap waits 25 ms before writing, so an immediate SIGKILL (as
+        // `kill_on_drop` would send) lands before the marker. The guard's
+        // SIGKILL escalation is held back by the test until the marker
+        // appears, so the result does not depend on bash being scheduled
+        // within the production 100 ms grace period. The production
+        // escalation is covered by the other tests, in particular
+        // `dropping_the_future_kills_group_that_ignores_sigterm`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "trap 'sleep 0.025; echo done > term.marker' TERM; echo $$ > leader.pid; sleep 60 & echo $! > sibling.pid; wait"
+                .to_string(),
+            timeout: Some(90),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids_named(dir.path(), &["leader.pid", "sibling.pid"]) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        let hold = crate::tools::bash::bash::test_hooks::hold_escalation(pids[0]);
+        drop(fut);
+        let marker = dir.path().join("term.marker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "bash did not run its TERM trap before exiting"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hold.release();
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn error_after_spawn_kills_group() {
+        // An error on one of the `?` paths after spawn returns from
+        // `execute_command` with the guard still armed, so the group is killed.
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::tools::bash::bash::test_hooks::fail_after_spawn_when_released(dir.path());
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            r = &mut fut => panic!("command ended before its PIDs were recorded: {r:?}"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        std::fs::write(dir.path().join(".shai-test-fail-after-spawn"), b"").unwrap();
+        let result = fut.await;
+        assert!(
+            error_text(&result).contains("forced error after spawn"),
+            "{result:?}"
+        );
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn normal_exit_leaves_backgrounded_children_alone() {
+        // Disarm on success: a deliberately backgrounded process must survive.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "sleep 20 >/dev/null 2>&1 & echo $! > bg.pid".to_string(),
+            timeout: Some(30),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let result = Tool::execute(&tool, p, None).await;
+        assert!(result.is_success(), "{result:?}");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("bg.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = KillRecorded(vec![pid]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            is_alive(pid),
+            "backgrounded child was killed on normal exit"
+        );
+    }
+}
