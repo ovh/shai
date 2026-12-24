@@ -13,15 +13,62 @@ fn error_text(result: &crate::tools::types::ToolResult) -> String {
     }
 }
 
-/// Own working directory for tests that assert on exact output. The process
-/// cwd is shared across tests, and runner tests `set_current_dir` into a
-/// `TempDir` that is later deleted; a child inheriting that cwd prints
+/// Own working directory for bash tests so children never inherit a deleted
+/// process cwd. Runner tests `set_current_dir` into a `TempDir` that is later
+/// dropped; a child with `working_dir: None` then prints
 /// `shell-init: error retrieving current directory` on stderr, which the tool
-/// appends to stdout. Keep the returned `TempDir` alive for the whole test.
+/// appends after stdout (breaking exact-output assertions in the full lib suite).
+/// Keep the returned `TempDir` alive for the whole test.
 fn isolated_dir() -> (tempfile::TempDir, Option<String>) {
     let dir = tempfile::TempDir::new().expect("temp working dir");
     let path = dir.path().to_string_lossy().into_owned();
     (dir, Some(path))
+}
+
+/// Char-boundary-safe excerpt around stderr pollution (usually appended at the end).
+fn deleted_cwd_pollution_snippet(output: &str) -> String {
+    const RADIUS: usize = 120;
+    const NEEDLES: [&str; 2] = [
+        "shell-init: error retrieving current directory",
+        "\n--- STDERR ---\n",
+    ];
+    let at = NEEDLES
+        .iter()
+        .find_map(|needle| output.find(needle))
+        .unwrap_or_else(|| output.len().saturating_sub(RADIUS));
+    let lo_target = at.saturating_sub(RADIUS);
+    let hi_target = (at + RADIUS).min(output.len());
+    let lo = (0..=lo_target)
+        .rev()
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(0);
+    let hi = (hi_target..=output.len())
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(output.len());
+    let mut snippet = String::new();
+    if lo > 0 {
+        snippet.push_str("...");
+    }
+    snippet.push_str(&output[lo..hi]);
+    if hi < output.len() {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
+/// These commands are stdout-only; stderr appended by the tool means the child
+/// inherited a bad cwd (see `isolated_dir`).
+fn assert_no_deleted_cwd_pollution(output: &str) {
+    assert!(
+        !output.contains("shell-init: error retrieving current directory"),
+        "bash child inherited a deleted process cwd: {}",
+        deleted_cwd_pollution_snippet(output)
+    );
+    assert!(
+        !output.contains("\n--- STDERR ---\n"),
+        "unexpected stderr on a stdout-only command: {}",
+        deleted_cwd_pollution_snippet(output)
+    );
 }
 
 #[test]
@@ -43,11 +90,12 @@ async fn test_bash_tool_creation() {
 
 #[tokio::test]
 async fn test_bash_tool_execution() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::new();
     let params = BashToolParams {
         command: "echo hello".to_string(),
         timeout: Some(30),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
 
@@ -66,11 +114,12 @@ async fn test_bash_tool_execution() {
 
 #[tokio::test]
 async fn test_timeout_keeps_partial_stdout() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::new();
     let params = BashToolParams {
         command: "echo PARTIAL_MARKER; sleep 5".to_string(),
         timeout: Some(1),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
 
@@ -117,6 +166,7 @@ async fn test_timeout_keeps_partial_stdout() {
 
 #[tokio::test]
 async fn test_omitted_timeout_uses_default_from_config() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 1,
         max_timeout_secs: 1800,
@@ -124,7 +174,7 @@ async fn test_omitted_timeout_uses_default_from_config() {
     let params = BashToolParams {
         command: "echo BEFORE; sleep 5".to_string(),
         timeout: None,
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let result = Tool::execute(&tool, params, None).await;
@@ -137,6 +187,7 @@ async fn test_omitted_timeout_uses_default_from_config() {
 #[tokio::test]
 async fn test_model_timeout_zero_uses_default_not_unlimited() {
     // A model passing timeout:0 must not disable the hang fix.
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 1,
         max_timeout_secs: 1800,
@@ -144,7 +195,7 @@ async fn test_model_timeout_zero_uses_default_not_unlimited() {
     let params = BashToolParams {
         command: "echo ZERO_IGNORED; sleep 5".to_string(),
         timeout: Some(0),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -161,6 +212,7 @@ async fn test_model_timeout_zero_uses_default_not_unlimited() {
 
 #[tokio::test]
 async fn test_max_timeout_caps_huge_value() {
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 300,
         max_timeout_secs: 1,
@@ -168,7 +220,7 @@ async fn test_max_timeout_caps_huge_value() {
     let params = BashToolParams {
         command: "echo CAPPED; sleep 5".to_string(),
         timeout: Some(99999),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -186,6 +238,7 @@ async fn test_max_timeout_caps_huge_value() {
 #[tokio::test]
 async fn test_drain_buffer_bounded_under_flood() {
     // Flooding stdout must not grow the drain buffer without bound.
+    let (_wd_guard, wd) = isolated_dir();
     let tool = BashTool::with_config(BashToolConfig {
         default_timeout_secs: 5,
         max_timeout_secs: 5,
@@ -193,7 +246,7 @@ async fn test_drain_buffer_bounded_under_flood() {
     let params = BashToolParams {
         command: r#"python3 -c "import sys; sys.stdout.buffer.write(b'x'*200000); sys.stdout.buffer.flush(); import time; time.sleep(5)""#.to_string(),
         timeout: Some(1),
-        working_dir: None,
+        working_dir: wd,
         env: HashMap::new(),
     };
     let started = Instant::now();
@@ -228,6 +281,7 @@ async fn test_drain_truncation_keeps_utf8_char_boundary() {
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
         // Expected marker written out independently of drain_truncation_marker(),
         // so a regression in the production formatter cannot pass this test.
         assert_eq!(super::bash::DRAIN_BUFFER_MAX_BYTES, 65536);
@@ -265,6 +319,7 @@ sys.stdout.buffer.flush()
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
         assert!(
             output.contains("truncated: earlier output omitted"),
             "missing truncation marker: {}",
@@ -316,6 +371,7 @@ sys.stdout.buffer.flush()
     let result = Tool::execute(&tool, params, None).await;
     assert!(result.is_success(), "{:?}", result);
     if let crate::tools::types::ToolResult::Success { output, .. } = result {
+        assert_no_deleted_cwd_pollution(&output);
         assert!(
             !output.contains('\u{FFFD}'),
             "replacement char present: corrupted UTF-8 across chunk boundary"
