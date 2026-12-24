@@ -54,6 +54,15 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `model` | string | Model identifier |
 | `tool_method` | string | Tool call method (`"auto"`, `"function_call"`, `"function_call_required"`, `"structured_output"`) |
 
+## LLM HTTP client environment variables
+
+`ChatClient` (used by the Mistral provider and any provider built on `ChatClient`) reads these process environment variables when constructing its HTTP client:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHAI_LLM_CONNECT_TIMEOUT_SECS` | `10` | Maximum time to establish a TCP/TLS connection to the provider. Invalid or zero values fall back to the default. |
+| `SHAI_LLM_READ_TIMEOUT_SECS` | `300` | Idle timeout between successive reads on a connection (including time to first response byte). Each successful read resets the timer, so long SSE streams are not cut off merely for running many minutes. Invalid or zero values fall back to the default. |
+
 ## Management
 
 The auth configuration is managed via the `shai auth` interactive wizard:
