@@ -230,18 +230,41 @@ use super::command::CommandRegistry;
 
 pub struct CommandSuggestion {
     suggestions: Vec<String>,
+    display_labels: Vec<String>,
     selected_index: Option<usize>,
+    /// Custom commands discovered when the input entered slash mode. Reused on
+    /// later keystrokes until the input no longer starts a slash command.
+    cached_custom_commands: Option<shai_core::tools::prompts::commands::SlashCommandCatalog>,
+    /// Number of times custom commands were discovered for this suggestion
+    /// state (tests).
+    #[cfg(test)]
+    discovery_count: usize,
 }
 
 impl CommandSuggestion {
-    fn all_commands() -> Vec<&'static str> {
-        CommandRegistry::commands().iter().map(|c| c.name).collect()
+    fn all_commands(
+        catalog: &shai_core::tools::prompts::commands::SlashCommandCatalog,
+    ) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = CommandRegistry::commands()
+            .iter()
+            .map(|c| (c.name.to_string(), c.name.to_string()))
+            .collect();
+        for cmd in catalog.commands() {
+            let insert = format!("/{}", cmd.name);
+            let label = format!("/{} ({})", cmd.name, cmd.source.label());
+            entries.push((insert, label));
+        }
+        entries
     }
 
     pub fn new() -> Self {
         Self {
             suggestions: Vec::new(),
+            display_labels: Vec::new(),
             selected_index: None,
+            cached_custom_commands: None,
+            #[cfg(test)]
+            discovery_count: 0,
         }
     }
 
@@ -256,7 +279,20 @@ impl CommandSuggestion {
 
     pub fn clear(&mut self) {
         self.suggestions.clear();
+        self.display_labels.clear();
         self.selected_index = None;
+    }
+
+    /// Drop the cached custom commands after the input is reset without a
+    /// keystroke (submit, double Escape), so the next slash input rescans
+    /// the prompts folders.
+    pub fn invalidate_custom_commands(&mut self) {
+        self.leave_slash_mode();
+    }
+
+    fn leave_slash_mode(&mut self) {
+        self.clear();
+        self.cached_custom_commands = None;
     }
 
     pub fn next(&mut self) {
@@ -284,19 +320,45 @@ impl CommandSuggestion {
     }
 
     pub fn update(&mut self, input: &str) {
-        if input.starts_with('/') && !input.contains(' ') {
-            let prefix = input.trim();
-            let all = Self::all_commands();
-            let filtered: Vec<String> = all
-                .iter()
-                .filter(|cmd| cmd.starts_with(prefix))
-                .map(|s| s.to_string())
-                .collect();
-            if filtered.is_empty() || (filtered.len() == all.len() && prefix == "/") {
-                self.suggestions = all.iter().map(|s| s.to_string()).collect();
-            } else {
-                self.suggestions = filtered;
+        if !input.starts_with('/') {
+            self.leave_slash_mode();
+            return;
+        }
+        if self.cached_custom_commands.is_none() {
+            self.cached_custom_commands = Some(CommandRegistry::discover_custom_commands());
+            #[cfg(test)]
+            {
+                self.discovery_count += 1;
             }
+        }
+        let catalog = self
+            .cached_custom_commands
+            .clone()
+            .expect("custom command cache is filled on entering slash mode");
+        self.update_with_catalog(input, &catalog);
+    }
+
+    pub(crate) fn update_with_catalog(
+        &mut self,
+        input: &str,
+        catalog: &shai_core::tools::prompts::commands::SlashCommandCatalog,
+    ) {
+        if input.starts_with('/') && !input.chars().any(char::is_whitespace) {
+            let prefix_lower = input.trim().to_ascii_lowercase();
+            let all = Self::all_commands(catalog);
+            let filtered: Vec<(String, String)> = all
+                .iter()
+                .filter(|(cmd, _)| cmd.to_ascii_lowercase().starts_with(&prefix_lower))
+                .cloned()
+                .collect();
+            let chosen =
+                if filtered.is_empty() || (filtered.len() == all.len() && prefix_lower == "/") {
+                    all
+                } else {
+                    filtered
+                };
+            self.suggestions = chosen.iter().map(|(cmd, _)| cmd.clone()).collect();
+            self.display_labels = chosen.iter().map(|(_, label)| label.clone()).collect();
             self.selected_index = if self.suggestions.is_empty() {
                 None
             } else {
@@ -339,7 +401,12 @@ impl CommandSuggestion {
                         .fg(palette.suggestion_normal)
                         .bg(palette.background)
                 };
-                ListItem::new(cmd.as_str()).style(style)
+                let label = self
+                    .display_labels
+                    .get(actual_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or(cmd.as_str());
+                ListItem::new(label).style(style)
             })
             .collect();
 
@@ -417,5 +484,92 @@ mod tests {
 
         cs.next();
         assert_eq!(cs.selected_index, Some(0));
+    }
+
+    #[test]
+    fn test_command_suggestion_merges_builtins_before_custom_and_inserts_clean_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(user.join("review.md"), "Review body").unwrap();
+        std::fs::write(project.join("deploy.md"), "Deploy body").unwrap();
+
+        let builtins: Vec<&str> = CommandRegistry::commands().iter().map(|c| c.name).collect();
+        let catalog = shai_core::tools::prompts::commands::SlashCommandCatalog::discover_in(
+            Some(&user),
+            Some(&project),
+            &builtins,
+        );
+
+        let mut cs = CommandSuggestion::new();
+        cs.update_with_catalog("/", &catalog);
+        let builtin_count = CommandRegistry::commands().len();
+        assert_eq!(cs.suggestions.len(), builtin_count + 2);
+        // Built-ins come first
+        for (i, builtin) in CommandRegistry::commands().iter().enumerate() {
+            assert_eq!(cs.suggestions[i], builtin.name);
+            assert_eq!(cs.display_labels[i], builtin.name);
+        }
+        // Custom commands follow, sorted alphabetically, with source labels in display_labels
+        assert_eq!(cs.suggestions[builtin_count], "/deploy");
+        assert_eq!(cs.display_labels[builtin_count], "/deploy (project)");
+        assert_eq!(cs.suggestions[builtin_count + 1], "/review");
+        assert_eq!(cs.display_labels[builtin_count + 1], "/review (user)");
+
+        // Prefix match selects clean "/review" for insertion (not "/review (user)")
+        cs.update_with_catalog("/rev", &catalog);
+        assert_eq!(cs.suggestions, vec!["/review"]);
+        assert_eq!(cs.display_labels, vec!["/review (user)"]);
+        assert_eq!(cs.selected(), Some("/review"));
+    }
+
+    #[test]
+    fn non_slash_input_skips_custom_command_discovery() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("hello");
+        assert!(!cs.is_active());
+        assert!(cs.cached_custom_commands.is_none());
+        assert_eq!(cs.discovery_count, 0);
+    }
+
+    #[test]
+    fn slash_mode_caches_discovery_until_leaving_slash_input() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_some());
+
+        cs.update("/e");
+        cs.update("/ex");
+        cs.update("/exit ");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_some());
+
+        cs.update("plain text");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_none());
+
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 2);
+        assert!(cs.cached_custom_commands.is_some());
+    }
+
+    #[test]
+    fn resetting_input_invalidates_cached_custom_commands() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("/");
+        cs.update("/rev");
+        assert_eq!(cs.discovery_count, 1);
+
+        // Submitting or clearing the input resets the cache explicitly.
+        cs.invalidate_custom_commands();
+        assert!(cs.cached_custom_commands.is_none());
+        assert!(!cs.is_active());
+
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 2);
+        assert!(cs.cached_custom_commands.is_some());
     }
 }

@@ -238,6 +238,7 @@ impl InputArea<'_> {
                     self.history_index = self.history.len();
 
                     self.input = TextArea::default();
+                    self.cmd_suggestion.invalidate_custom_commands();
                     if input.starts_with('/') {
                         return Some(UserAction::UserAppCommand { command: input });
                     } else {
@@ -337,6 +338,7 @@ impl InputArea<'_> {
                 // Second escape within 1 second - clear input
                 if escape_time.elapsed() < Duration::from_secs(1) {
                     self.input = TextArea::default();
+                    self.cmd_suggestion.invalidate_custom_commands();
                     self.escape_press_time = None;
                     self.helper_msg = None;
                     return UserAction::Nope;

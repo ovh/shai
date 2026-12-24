@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod memory;
 pub mod prompts;
 pub mod skills;
+pub mod task;
 pub mod todo;
 pub mod types;
 
@@ -14,6 +15,11 @@ pub mod types;
 mod tests_llm;
 
 pub use shai_macros::tool;
+
+/// Group of the tools compiled into shai, as the `#[tool]` macro reports it.
+/// No tool that comes from configuration can be in it (see
+/// `WrappedMcpTool::group`).
+pub const BUILTIN_TOOL_GROUP: &str = "builtin";
 pub use types::{
     AnyTool, AnyToolBox, Tool, ToolCall, ToolCapability, ToolEmptyParams, ToolError, ToolResult,
 };
@@ -31,6 +37,7 @@ pub use mcp::{
 };
 pub use memory::{MemoryRemoveTool, MemoryWriteTool};
 pub use skills::SkillTool;
+pub use task::{TaskCancelTool, TaskTool, TaskWaitTool};
 pub use todo::{
     TodoItem, TodoItemInput, TodoReadTool, TodoStatus, TodoStorage, TodoWriteParams, TodoWriteTool,
 };
@@ -50,6 +57,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "skills",
     "memory_write",
     "memory_remove",
+    "task",
+    "task_wait",
+    "task_cancel",
 ];
 
 /// Factory function to create a built-in tool by name.
@@ -76,6 +86,9 @@ pub fn create_tool(
         "skills" => Some(Box::new(SkillTool::new())),
         "memory_write" => Some(Box::new(MemoryWriteTool::new())),
         "memory_remove" => Some(Box::new(MemoryRemoveTool::new())),
+        "task" => Some(Box::new(TaskTool::new())),
+        "task_wait" => Some(Box::new(TaskWaitTool::new())),
+        "task_cancel" => Some(Box::new(TaskCancelTool::new())),
         _ => None,
     }
 }

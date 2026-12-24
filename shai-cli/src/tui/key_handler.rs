@@ -79,6 +79,10 @@ impl App<'_> {
                         let session_id = session.session_id.clone();
                         let trace = session.trace.clone();
 
+                        let agent_name = self.agent_meta.name().map(|s| s.to_string());
+                        if !self.may_replace_agent(agent_name.as_deref()) {
+                            return Ok(());
+                        }
                         self.input.alert_msg(
                             &format!("Restoring session {}...", &session_id[..8]),
                             Duration::from_secs(2),
@@ -88,7 +92,7 @@ impl App<'_> {
                             let _ = agent.controller.terminate().await;
                         }
 
-                        let agent_name = self.agent_meta.name().map(|s| s.to_string());
+                        self.session_options.reset_prewalk_signals();
                         self.start_agent(agent_name.as_deref()).await.map_err(|e| {
                             io::Error::other(format!("Failed to start agent: {}", e))
                         })?;
@@ -437,6 +441,19 @@ impl App<'_> {
         Ok(())
     }
 
+    pub(crate) async fn submit_user_input(&mut self, input: String) {
+        // Submitting a message implies the user wants to follow the conversation
+        self.renderer.history_mut().scroll_to_bottom();
+        if let Some(ref agent) = self.agent {
+            if agent.controller.send_user_input(input).await.is_err() {
+                self.notify(
+                    "channel with agent closed. Please restart the app",
+                    Duration::from_secs(3),
+                );
+            }
+        }
+    }
+
     pub(crate) async fn handle_user_action(&mut self, action: UserAction) -> io::Result<()> {
         match action {
             UserAction::Nope => {}
@@ -447,21 +464,7 @@ impl App<'_> {
                 }
             }
             UserAction::UserInput { input } => {
-                // Submitting a message implies the user wants to follow the conversation
-                self.renderer.history_mut().scroll_to_bottom();
-                if let Some(ref agent) = self.agent {
-                    if agent
-                        .controller
-                        .send_user_input(input.clone())
-                        .await
-                        .is_err()
-                    {
-                        self.notify(
-                            "channel with agent closed. Please restart the app",
-                            Duration::from_secs(3),
-                        );
-                    }
-                }
+                self.submit_user_input(input).await;
             }
             UserAction::UserAppCommand { command } => {
                 let _ = super::command::CommandRegistry::dispatch(&command, self).await;
