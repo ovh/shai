@@ -29,7 +29,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
         "OVH_API_KEY": "your-api-key"
       },
       "model": "qwen3-32b-instruct",
-      "tool_method": "function_call"
+      "tool_method": "FunctionCall"
     }
   ],
   "selected_provider": 0,
@@ -52,7 +52,9 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `provider` | string | Provider identifier (e.g. `"ovhcloud"`, `"openai"`, `"anthropic"`) |
 | `env_vars` | object&lt;string, string&gt; | Environment variables passed to the provider (API keys, base URLs) |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method (`"auto"`, `"function_call"`, `"function_call_required"`, `"structured_output"`) |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, or `"Parsing"`); `"Parsing"` is accepted by the config parser but not implemented, so if it is ever the active method, tool calls fail with `method not supported` |
+
+**Note:** The configured `tool_method` is currently ignored when an agent starts; the runtime defaults to `"FunctionCall"`. See [Agent configuration](agents.md#agentproviderconfig) for switching the active method in the TUI.
 
 ## Management
 
