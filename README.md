@@ -70,14 +70,16 @@ shai --latest                # Restore the most recent session
 Run shai without the TUI for scripting and automation:
 
 ```bash
-shai -p "make me a hello world in main.py"
-echo "make me a hello world in main.py" | shai
+shai --yes -p "make me a hello world in main.py"
+echo "make me a hello world in main.py" | shai --yes
 ```
+
+Headless runs only read-only tools unless you pass `--yes`, which lets the agent write files, run bash and use the network. See [Headless permissions](docs/cli-reference.md#headless-permissions).
 
 Chain multiple shai calls together:
 
 ```bash
-echo "make me a hello world in main.py" | shai --trace | shai -p "now run it!"
+echo "make me a hello world in main.py" | shai --yes --trace | shai --yes -p "now run it!"
 ```
 
 ### Interactive Pipe Mode
@@ -94,7 +96,10 @@ Run shai as an HTTP service with SSE streaming support:
 
 ```bash
 shai serve --port 3000
+shai serve --port 3000 --yes   # let sessions write files, run bash and use the network
 ```
+
+Without `--yes`, sessions run only read-only tools; other tool calls are denied immediately.
 
 ![shai http](./docs/assets/shai-http.png)
 
@@ -155,6 +160,8 @@ shai list agent      # List available agents
 
 Agent configs live in `~/.config/shai/agents/`. See [Agent Configuration](./docs/configurations/agents.md) for the full schema.
 
+The main agent can also hand a self-contained task to a subagent, a persona defined in a Markdown file. See [Subagents](./docs/configurations/subagents.md).
+
 ### Skills
 
 Skills are composable, on-demand procedural instructions that extend shai's capabilities:
@@ -176,6 +183,7 @@ They are discovered from `.shai/skills/` (project), `~/.config/shai/skills/` (gl
 | `/restore [index\|id]` | Restore a previous session |
 | `/latest` | Restore the most recent session |
 | `/temp <float>` | Set sampling temperature |
+| `/effort [level]` | Show or set reasoning effort. Sends `reasoning_effort` on OpenAI-compatible providers; models that do not support it may reject non-`auto` values. Anthropic extended thinking is not yet supported. |
 | `/tc <method>` | Set tool call method (`auto`, `fc`, `fc2`, `so`) |
 | `/theme [dark\|light\|toggle]` | Set or toggle theme |
 | `/tokens` | Display token usage |

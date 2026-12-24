@@ -107,6 +107,9 @@ impl AgentCore {
                 }
 
                 Ok((tool, mut call)) => {
+                    // Captured now: `tool` is moved when the call is executed.
+                    let is_builtin = tool.group() == Some(crate::tools::BUILTIN_TOOL_GROUP);
+
                     // Inject agent's working_dir as default for bash tool if not specified
                     if call.tool_name == "bash" {
                         if let Some(dir) = &working_dir {
@@ -178,13 +181,10 @@ impl AgentCore {
                         None
                     };
 
-                    let cached_read = if let Some(ref _key) = read_cache_key {
-                        let cache = tool_cache.read_cache.read().await;
-                        cache
-                            .iter()
-                            .rev()
-                            .find(|(c, _)| c == _key.as_str())
-                            .map(|(_, output)| output.clone())
+                    // Generation of the read cache this call started under.
+                    let read_started = tool_cache.read_started();
+                    let cached_read = if let Some(ref key) = read_cache_key {
+                        tool_cache.cached_read(key).await
                     } else {
                         None
                     };
@@ -222,8 +222,12 @@ impl AgentCore {
                             }
                         };
 
-                        // Cache the result if it was a bash command
-                        if let Some(ref cmd) = normalized_command {
+                        // Cache the result if it was a bash command that succeeded:
+                        // cache hits are replayed as success, so a denied or failed
+                        // command must never be stored
+                        if let (Some(ref cmd), true) =
+                            (&normalized_command, exec_result.is_success())
+                        {
                             let compacted = compact_tool_result(
                                 &call.tool_name,
                                 exec_result.metadata(),
@@ -246,11 +250,9 @@ impl AgentCore {
                                     &exec_result.to_string(),
                                     compaction_config,
                                 );
-                                let mut cache = tool_cache.read_cache.write().await;
-                                cache.push((key.clone(), compacted));
-                                if cache.len() > tool_cache.max_cached_reads {
-                                    cache.remove(0);
-                                }
+                                tool_cache
+                                    .store_read(key.clone(), compacted, read_started)
+                                    .await;
                             }
                         }
 
@@ -325,8 +327,15 @@ impl AgentCore {
                         });
                     };
 
+                    // Only built-in tools count towards a prewalk handoff: an
+                    // MCP tool may happen to share a name with one.
+                    if is_builtin {
+                        tool_ctx.prewalk_signals.observe(&call.tool_name, &result);
+                    }
+
                     // Emit tool call finish event
-                    let tool_was_denied = result.is_denied();
+                    let tool_was_denied = result.is_denied()
+                        || (tool_ctx.stop_on_headless_denial && result.is_headless_denial());
                     info!(target: "agent::tool_completed", call = ?tc_for_error.function.name.clone(), result = ?result);
                     // Capture the resolved name before `call` moves into ToolCallCompleted.
                     let resolved_tool_name = call.tool_name.clone();
@@ -374,6 +383,12 @@ impl AgentCore {
             let can_run = tool.capabilities().is_empty()
                 || tool.capabilities() == [ToolCapability::Read]
                 || claims.read().await.is_sudo();
+
+            // Non-interactive sessions (headless CLI, HTTP server) have nobody
+            // to answer a prompt: deny at once instead of waiting forever
+            if !can_run && claims.read().await.is_non_interactive() {
+                return ToolResult::error(headless_denial(&call.tool_name, tool.capabilities()));
+            }
 
             // request permission if needed (|| is short-circuiting, so won't call if can_run is true)
             let can_run = can_run
@@ -508,6 +523,30 @@ impl AgentCore {
                     .map(|tool| (tool, tool_call))
             })
     }
+}
+
+/// Tool result for a call refused in a non-interactive session.
+fn headless_denial(tool_name: &str, capabilities: &[ToolCapability]) -> String {
+    let needs: Vec<&str> = capabilities
+        .iter()
+        .filter_map(|c| match c {
+            ToolCapability::Read => None,
+            ToolCapability::Write => Some("write"),
+            ToolCapability::Network => Some("network"),
+        })
+        .collect();
+    format!(
+        "{}; pass --yes to allow): tool '{}' needs {} access, \
+         and this non-interactive session only runs read-only tools. \
+         Do not retry this tool; tell the user it needs --yes.",
+        crate::tools::types::HEADLESS_DENIAL_PREFIX,
+        tool_name,
+        if needs.is_empty() {
+            "elevated".to_string()
+        } else {
+            needs.join(" and ")
+        }
+    )
 }
 
 /// Map a tool name emitted by the LLM onto an available tool.
@@ -729,6 +768,232 @@ mod tests {
         assert!(result.is_success());
     }
 
+    fn headless_claims() -> ClaimManager {
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        claims
+    }
+
+    /// Run a tool the way headless / HTTP sessions do: an event channel exists
+    /// (stdout printer or SSE stream) but nobody answers permission prompts.
+    /// Returns None if the call blocked instead of answering immediately.
+    async fn exec_headless(
+        tool: Arc<dyn AnyTool>,
+        call: ToolCall,
+        claims: ClaimManager,
+    ) -> (Option<ToolResult>, bool) {
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+        let (_internal_tx, internal_rx) = broadcast::channel(16);
+        let handle = AgentCore::spawn_tool_exec(
+            tool,
+            call,
+            CancellationToken::new(),
+            Arc::new(RwLock::new(claims)),
+            Some(event_tx),
+            internal_rx,
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .ok()
+            .map(|r| r.expect("tool execution task panicked"));
+        let mut prompted = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, AgentEvent::PermissionRequired { .. }) {
+                prompted = true;
+            }
+        }
+        (result, prompted)
+    }
+
+    fn assert_headless_denied(result: Option<ToolResult>, prompted: bool, tool: &str) {
+        assert!(
+            !prompted,
+            "headless must not emit a permission prompt for {tool}"
+        );
+        let result = result.unwrap_or_else(|| panic!("headless {tool} call blocked"));
+        assert!(
+            result.is_error(),
+            "headless {tool} should be refused: {result:?}"
+        );
+        let text = result.to_string();
+        assert!(
+            text.contains("permission denied") && text.contains("--yes"),
+            "unclear denial for {tool}: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_denies_bash_immediately() {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        let marker = dir.path().join("ran");
+        let (result, prompted) = exec_headless(
+            make_tool("bash"),
+            make_call(
+                "bash",
+                serde_json::json!({"command": format!("touch {}", marker.display())}),
+            ),
+            headless_claims(),
+        )
+        .await;
+        assert_headless_denied(result, prompted, "bash");
+        assert!(!marker.exists(), "denied bash call must not run");
+    }
+
+    #[tokio::test]
+    async fn headless_denies_write_tool_immediately() {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        let target = dir.path().join("out.txt");
+        let (result, prompted) = exec_headless(
+            make_tool("write"),
+            make_call(
+                "write",
+                serde_json::json!({"files": [{"path": target.to_string_lossy(), "content": "x"}]}),
+            ),
+            headless_claims(),
+        )
+        .await;
+        assert_headless_denied(result, prompted, "write");
+        assert!(!target.exists(), "denied write call must not write");
+    }
+
+    #[tokio::test]
+    async fn headless_denies_network_tool_immediately() {
+        let (result, prompted) = exec_headless(
+            make_tool("fetch"),
+            make_call("fetch", serde_json::json!({"url": "http://127.0.0.1:9/"})),
+            headless_claims(),
+        )
+        .await;
+        assert_headless_denied(result, prompted, "fetch");
+    }
+
+    #[tokio::test]
+    async fn headless_allows_read_only_tools() {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        std::fs::File::create(dir.path().join("file.txt")).expect("failed to create file");
+        let (result, prompted) = exec_headless(
+            make_tool("ls"),
+            make_call(
+                "ls",
+                serde_json::json!({"directory": dir.path().to_string_lossy()}),
+            ),
+            headless_claims(),
+        )
+        .await;
+        assert!(!prompted);
+        let result = result.expect("headless ls blocked");
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.to_string().contains("file.txt"));
+    }
+
+    #[tokio::test]
+    async fn headless_with_yes_runs_bash() {
+        let mut claims = headless_claims();
+        claims.sudo();
+        let (result, prompted) = exec_headless(
+            make_tool("bash"),
+            make_call("bash", serde_json::json!({"command": "echo headless-yes"})),
+            claims,
+        )
+        .await;
+        assert!(!prompted);
+        let result = result.expect("headless --yes bash blocked");
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.to_string().contains("headless-yes"));
+    }
+
+    struct IdleBrain;
+
+    #[async_trait::async_trait]
+    impl crate::agent::Brain for IdleBrain {
+        async fn next_step(
+            &mut self,
+            _: crate::agent::ThinkerContext,
+            _: crate::agent::ToolBudgetRef,
+        ) -> Result<crate::agent::ThinkerDecision, crate::agent::AgentError> {
+            unreachable!("tool cache tests never think")
+        }
+    }
+
+    /// Run the same bash command twice through the full tool path
+    /// (cache included) and return both results.
+    async fn run_bash_twice(command: &str, allow_all: bool) -> (ToolResult, ToolResult) {
+        let mut agent = crate::agent::AgentBuilder::with_brain(Box::new(IdleBrain))
+            .tools(vec![create_tool(
+                "bash",
+                Arc::new(FsOperationLog::new()),
+                Arc::new(TodoStorage::new()),
+                &[],
+                &crate::tools::BashToolConfig::default(),
+            )
+            .expect("bash tool")])
+            .headless_permissions(allow_all)
+            .build();
+        let mut events = agent.watch();
+        let ctx = agent.tool_ctx.clone();
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            AgentCore::spawn_tool_static(
+                llm_call("bash", serde_json::json!({ "command": command })),
+                CancellationToken::new(),
+                ctx.clone(),
+            )
+            .await
+            .expect("tool task panicked");
+            let result = loop {
+                if let AgentEvent::ToolCallCompleted { result, .. } =
+                    events.recv().await.expect("event channel closed")
+                {
+                    break result;
+                }
+            };
+            results.push(result);
+        }
+        let second = results.pop().unwrap();
+        (results.pop().unwrap(), second)
+    }
+
+    #[tokio::test]
+    async fn denied_bash_is_not_replayed_as_success() {
+        let (first, second) = run_bash_twice("echo cache-denied", false).await;
+        assert!(first.is_error(), "{first:?}");
+        assert!(
+            second.is_error(),
+            "denied bash was replayed from cache as success: {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_bash_is_not_replayed_as_success() {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        let marker = dir.path().join("runs");
+        let command = format!("echo x >> {} && exit 3", marker.display());
+        let (first, second) = run_bash_twice(&command, true).await;
+        assert!(first.is_error(), "{first:?}");
+        assert!(
+            second.is_error(),
+            "failed bash was replayed from cache as success: {second:?}"
+        );
+        let runs = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(runs.lines().count(), 2, "failed bash should run again");
+    }
+
+    #[tokio::test]
+    async fn successful_bash_is_still_cached() {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        let marker = dir.path().join("runs");
+        let command = format!("echo x >> {}", marker.display());
+        let (first, second) = run_bash_twice(&command, true).await;
+        assert!(first.is_success(), "{first:?}");
+        assert!(second.is_success(), "{second:?}");
+        let runs = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "successful bash should come from cache"
+        );
+    }
+
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -827,5 +1092,255 @@ mod tests {
         };
         assert!(err.contains("tool not found: 'search'"), "{}", err);
         assert!(err.contains("read") && err.contains("ls"), "{}", err);
+    }
+
+    // ---- a read in flight while the read cache is invalidated ----
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct GatedReadParams {
+        #[allow(dead_code)]
+        files: Vec<serde_json::Value>,
+    }
+
+    /// A `read` that returns only once its gate opens.
+    struct GatedRead {
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[crate::tools::tool(name = "read", description = "A read that waits for a gate")]
+    impl GatedRead {
+        async fn execute(&self, _params: GatedReadParams) -> ToolResult {
+            self.started.notify_one();
+            self.gate.notified().await;
+            ToolResult::success("the file as it was before the edit".to_string())
+        }
+    }
+
+    /// Start a parent `read` that stays in flight; the caller then
+    /// invalidates the cache, opens the gate and looks at what was stored.
+    async fn gated_read_in_flight() -> (
+        crate::agent::agent::ToolCache,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = crate::agent::scripted_llm::Script::new(vec![]);
+        let agent = crate::agent::AgentBuilder::with_brain(Box::new(
+            crate::runners::coder::CoderBrain::new(script.client("parent"), "m".to_string()),
+        ))
+        .tools(vec![Box::new(GatedRead {
+            started: started.clone(),
+            gate: gate.clone(),
+        })])
+        .permissions(ClaimManager::with_sudo())
+        .build();
+        let cache = agent.tool_ctx.tool_cache.clone();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "read",
+                serde_json::json!({"files": [{"path": "/some/file"}]}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("the read did not start");
+        (cache, gate, handle)
+    }
+
+    async fn finish_the_read(
+        gate: Arc<tokio::sync::Notify>,
+        handle: tokio::task::JoinHandle<bool>,
+    ) {
+        gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the read did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finished_read_is_cached() {
+        // The control: with no invalidation the result is stored, so the
+        // tests below can tell a store from none.
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        finish_the_read(gate, handle).await;
+        assert_eq!(cache.read_cache.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_in_flight_does_not_store_after_an_awaited_invalidation() {
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        cache.invalidate_reads().await;
+        finish_the_read(gate, handle).await;
+        assert!(
+            cache.read_cache.read().await.is_empty(),
+            "a read that started before the invalidation was cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_in_flight_does_not_store_after_a_drop_path_invalidation() {
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        cache.invalidate_reads_now();
+        finish_the_read(gate, handle).await;
+        assert!(
+            cache.read_cache.read().await.is_empty(),
+            "a read that started before the invalidation was cached"
+        );
+    }
+
+    // ---- the cache's own rules ----
+
+    fn fresh_cache() -> crate::agent::agent::ToolCache {
+        crate::agent::agent::ToolCache::new(&Default::default())
+    }
+
+    async fn cache_with_one_entry() -> crate::agent::agent::ToolCache {
+        let cache = fresh_cache();
+        cache
+            .store_read("k".to_string(), "old".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k").await.as_deref(), Some("old"));
+        cache
+    }
+
+    #[tokio::test]
+    async fn a_hit_is_not_served_while_a_clear_is_pending() {
+        // An invalidation has moved the generation but its clear has not
+        // happened (it waits for the lock): the entry is still there, and
+        // must not be returned.
+        let cache = cache_with_one_entry().await;
+        cache
+            .read_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(cache.read_cache.read().await.len(), 1);
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn an_invalidation_waiting_for_the_lock_already_hides_hits() {
+        let cache = cache_with_one_entry().await;
+        // A reader holds the lock, so the clear has to wait.
+        let held = cache.read_cache.read().await;
+        let waiting = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.invalidate_reads().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.read_started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the invalidation did not start");
+        assert!(!waiting.is_finished());
+        assert_eq!(held.len(), 1);
+        // While it waits the entry is still there but is not served, and
+        // asking does not wait behind the writer.
+        let hit = tokio::time::timeout(std::time::Duration::from_secs(1), cache.cached_read("k"))
+            .await
+            .expect("a lookup waited behind the invalidation");
+        assert_eq!(hit, None);
+        drop(held);
+        waiting.await.unwrap();
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_clear_that_could_not_be_scheduled_is_done_by_the_next_store() {
+        let cache = cache_with_one_entry().await;
+        // A reader holds the lock and the invalidation comes from a thread
+        // with no runtime (a drop there): it cannot clear and cannot
+        // schedule a clear, but it must move the generation.
+        let held = cache.read_cache.clone().read_owned().await;
+        let from_a_thread = cache.clone();
+        std::thread::spawn(move || from_a_thread.invalidate_reads_now())
+            .join()
+            .unwrap();
+        drop(held);
+        assert_eq!(cache.read_started(), 1);
+        assert_eq!(cache.read_cache.read().await.len(), 1, "nothing cleared it");
+        assert_eq!(cache.cached_read("k").await, None);
+        cache
+            .store_read("k2".to_string(), "new".to_string(), cache.read_started())
+            .await;
+        // The old entry is gone, the new one is served.
+        assert_eq!(cache.cached_read("k").await, None);
+        assert_eq!(cache.cached_read("k2").await.as_deref(), Some("new"));
+        // A read that started before still cannot store.
+        cache
+            .store_read("k3".to_string(), "late".to_string(), 0)
+            .await;
+        assert_eq!(cache.cached_read("k3").await, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_served_or_stored_while_reads_are_suspended() {
+        let cache = cache_with_one_entry().await;
+        cache.suspend_reads();
+        assert_eq!(cache.cached_read("k").await, None);
+        cache
+            .store_read("k2".to_string(), "mid".to_string(), cache.read_started())
+            .await;
+        // Looked at before the cache is cleared again by resuming.
+        assert!(cache.read_cache.read().await.is_empty());
+        cache.resume_reads().await;
+        assert!(cache.read_cache.read().await.is_empty());
+        cache
+            .store_read("k3".to_string(), "after".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k3").await.as_deref(), Some("after"));
+    }
+
+    // ---- a subagent stops at a headless refusal ----
+
+    /// Whether the batch of one `write` call in a non-interactive session
+    /// counts as denied.
+    async fn headless_write_counts_as_denied(stop_on_headless_denial: bool) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("out.txt");
+        let script = crate::agent::scripted_llm::Script::new(vec![]);
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        let mut agent = crate::agent::AgentBuilder::with_brain(Box::new(
+            crate::runners::coder::CoderBrain::new(script.client("parent"), "m".to_string()),
+        ))
+        .tools(vec![crate::tools::create_tool(
+            "write",
+            Arc::new(FsOperationLog::new()),
+            Arc::new(TodoStorage::new()),
+            &[],
+            &crate::tools::BashToolConfig::default(),
+        )
+        .unwrap()])
+        .permissions(claims)
+        .build();
+        agent.tool_ctx.stop_on_headless_denial = stop_on_headless_denial;
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "write",
+                serde_json::json!({"files": [{"path": target.to_str().unwrap(), "content": "x"}]}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        let denied = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the call did not finish")
+            .unwrap();
+        assert!(!target.exists(), "a headless session must not write");
+        denied
+    }
+
+    #[tokio::test]
+    async fn a_headless_refusal_ends_the_turn_only_for_a_subagent() {
+        // The top-level agent keeps going after a refusal (it is an ordinary
+        // error it can recover from); a subagent's turn ends.
+        assert!(!headless_write_counts_as_denied(false).await);
+        assert!(headless_write_counts_as_denied(true).await);
     }
 }

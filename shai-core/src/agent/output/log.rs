@@ -86,6 +86,18 @@ impl FileEventLogger {
             AgentEvent::TodoUpdated { todos } => {
                 format!("TodoUpdated: {} item(s)", todos.len())
             }
+            AgentEvent::ModelSwitched { provider, model } => {
+                format!("ModelSwitched: {}/{}", provider, model)
+            }
+            AgentEvent::AdvisorNote { severity, note } => {
+                format!("AdvisorNote: {} - {}", severity, note)
+            }
+            AgentEvent::AdvisorFailed { error, disabled } => {
+                format!("AdvisorFailed: {} (disabled={})", error, disabled)
+            }
+            AgentEvent::SubagentsNotice { notice } => {
+                format!("SubagentsNotice: {}", notice)
+            }
         };
 
         let log_line = format!(

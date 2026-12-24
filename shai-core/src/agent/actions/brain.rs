@@ -11,6 +11,10 @@ use tracing::info;
 impl AgentCore {
     /// Launch a brain task to decide next step
     pub async fn spawn_next_step(&mut self) {
+        // Every result of the previous step is in the trace and no request is
+        // in flight: the one point where the session may change model.
+        self.prewalk_if_due().await;
+
         let cancellation_token = CancellationToken::new();
         let cancel_token_clone = cancellation_token.clone();
         let trace = self.tool_ctx.trace.read().await.clone();
@@ -19,6 +23,7 @@ impl AgentCore {
         let method = self.method;
         let max_trace_chars = self.tool_ctx.compaction_config.max_trace_chars;
         let temperature = *self.temperature.read().await;
+        let reasoning_effort = *self.reasoning_effort.read().await;
         let is_plan_mode = self.tool_ctx.claims.read().await.is_plan_mode();
         let active_prompts = self.tool_ctx.claims.read().await.active_prompts().to_vec();
         let tool_call_count = *self.tool_ctx.tool_budget.count.read().await;
@@ -35,9 +40,11 @@ impl AgentCore {
             method,
             max_trace_chars,
             temperature,
+            reasoning_effort,
             is_plan_mode,
             active_prompts,
             tool_call_metadata: self.tool_ctx.tool_cache.tool_call_metadata.clone(),
+            advisor_note: self.take_advisor_note(),
         };
         let brain = self.brain.clone();
 
